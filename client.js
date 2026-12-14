@@ -5,11 +5,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const NS = 'system-status'
-    const STREAM_URL = '/dsh-system-status/stream'
-    const HISTORY_URL = '/dsh-system-status/history'
+    const STREAM_URL = './dsh-system-status/stream'
+    const HISTORY_URL = './dsh-system-status/history'
     const RANGES = ['1h', '6h', '24h', '7d']
     const RANGE_MS = { '1h': 3600e3, '6h': 6 * 3600e3, '24h': 24 * 3600e3, '7d': 7 * 24 * 3600e3 }
     const STALE_AFTER_MS = 8000
+    const MIN_RETRY_MS = 1000
+    const MAX_RETRY_MS = 30000
+    const MIN_ROLLBACK_FRAME_GAP_MS = 1000
 
     const DICT = {
       zh: {
@@ -23,7 +26,7 @@ window.__ModuleLoader__.load({
         vram: '显存',
         temp: '温度',
         unavailable: '不可用',
-        gpuUnavailable: '未检测到 NVIDIA 显卡（当前仅支持 NVIDIA）',
+        gpuUnavailable: '此时间范围内没有可用的 NVIDIA GPU 读数',
         connecting: '连接中',
         reconnecting: '重连中',
         stale: '数据已过期',
@@ -35,12 +38,14 @@ window.__ModuleLoader__.load({
         range7d: '近 7 天',
         rangeGroup: '时间范围',
         loading: '加载中…',
+        refreshing: '正在刷新…',
+        historyTimeout: '读取历史超时',
         empty: '这段时间没有记录。',
         loadFailed: '读取历史失败',
         retry: '重试',
         refresh: '刷新',
         disabledStorage: '历史目录不可写，只保留实时数据。',
-        unreadableStorage: '历史目录读取失败。',
+        unreadableStorage: '部分或全部历史记录无法读取。',
         runtimeOnly: '仅在 DSH 运行时记录；DSH 关闭期间没有数据。',
         window: '窗口',
         covered: '数据覆盖',
@@ -54,7 +59,7 @@ window.__ModuleLoader__.load({
         usedPercent: '已用',
         free: '剩余',
         total: '总量',
-        hoverHint: '在图上移动查看具体数值',
+        hoverHint: '移动指针、点按或用方向键查看读数',
         latest: '最新',
         singlePoint: '数据还不够画出曲线，DSH 再运行一会儿就有趋势了。',
       },
@@ -69,7 +74,7 @@ window.__ModuleLoader__.load({
         vram: 'VRAM',
         temp: 'Temp',
         unavailable: 'unavailable',
-        gpuUnavailable: 'No NVIDIA GPU detected (NVIDIA only for now)',
+        gpuUnavailable: 'No NVIDIA GPU readings in this time window',
         connecting: 'Connecting',
         reconnecting: 'Reconnecting',
         stale: 'Stale',
@@ -81,12 +86,14 @@ window.__ModuleLoader__.load({
         range7d: 'Last 7 days',
         rangeGroup: 'Time range',
         loading: 'Loading…',
+        refreshing: 'Refreshing…',
+        historyTimeout: 'History request timed out',
         empty: 'Nothing recorded in this window.',
         loadFailed: 'Could not read history',
         retry: 'Retry',
         refresh: 'Refresh',
         disabledStorage: 'The history directory is not writable, so only live data remains.',
-        unreadableStorage: 'The history directory could not be read.',
+        unreadableStorage: 'Some or all history records could not be read.',
         runtimeOnly: 'Recorded only while DSH runs; nothing is captured while it is closed.',
         window: 'Window',
         covered: 'Covered',
@@ -100,7 +107,7 @@ window.__ModuleLoader__.load({
         usedPercent: 'used',
         free: 'free',
         total: 'total',
-        hoverHint: 'Move over a chart to read values',
+        hoverHint: 'Point, tap, or use the arrow keys to read values',
         latest: 'Latest',
         singlePoint: 'Not enough samples for a curve yet; trend appears after DSH runs a little longer.',
       },
@@ -209,7 +216,7 @@ window.__ModuleLoader__.load({
 .dss-dock__readout{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
 .dss-dock__readout b{font-weight:500;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
 .dss-dock__sep{opacity:.5;padding:0 2px}
-.dss-dock__status{color:var(--dsw-alias-label-secondary);flex:0 0 auto}
+.dss-dock__status{color:var(--dsw-alias-label-secondary);flex:0 0 auto;white-space:nowrap;font-variant-numeric:tabular-nums}
 .dss-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .dss-page{height:100%;overflow:auto;box-sizing:border-box;padding:28px 24px 48px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:14px;line-height:1.6}
 .dss-page__inner{max-width:960px;margin:0 auto}
@@ -231,6 +238,7 @@ window.__ModuleLoader__.load({
 .dss-card__legend{display:flex;gap:12px;margin-left:auto;font-size:11px;color:var(--dsw-alias-label-secondary)}
 .dss-legend__swatch{display:inline-block;width:10px;height:2px;margin-right:5px;vertical-align:middle}
 .dss-chart{display:block;width:100%;height:auto}
+.dss-chart:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 .dss-chart__grid{stroke:var(--dsw-alias-border-l2);stroke-width:0.5}
 .dss-chart__axis{fill:var(--dsw-alias-label-secondary);font-size:10px}
 .dss-chart__hoverline{stroke:var(--dsw-alias-label-secondary);stroke-width:0.5;opacity:.7}
@@ -250,92 +258,189 @@ window.__ModuleLoader__.load({
 
     const StyleTag = () => h('style', { key: 'dss-style' }, CSS)
 
-    /** Live sample stream with staleness detection and exponential-backoff reconnection. */
-    function useLiveSample() {
-      const [state, setState] = React.useState({ sample: null, status: 'connecting', lastFrameAt: 0 })
-      React.useEffect(() => {
-        let source = null
-        let retryTimer = null
-        let retryMs = 1000
-        let failures = 0
-        let disposed = false
+    function isLiveSample(sample) {
+      const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+      const count = (value) => Number.isFinite(value) && value >= 0
+      const percent = (value) => count(value) && value <= 100
+      const capacity = (used, total) => count(used) && count(total) && total > 0 && used <= total
+      if (!record(sample)) return false
+      const { t, cpu, mem, gpu, disks } = sample
+      return (
+        count(t) && t <= 8.64e15 && // JavaScript Date's maximum timestamp
+        record(cpu) && percent(cpu.total) && Array.isArray(cpu.perCore) && cpu.perCore.every(percent) &&
+        record(mem) && capacity(mem.used, mem.total) &&
+        (gpu === null || (
+          record(gpu) &&
+          (gpu.util === null || percent(gpu.util)) &&
+          (gpu.vramUsed === null || count(gpu.vramUsed)) &&
+          (gpu.vramTotal === null || (count(gpu.vramTotal) && gpu.vramTotal > 0)) &&
+          (gpu.tempC === null || Number.isFinite(gpu.tempC)) &&
+          (gpu.powerW == null || count(gpu.powerW)) &&
+          (gpu.at === undefined || count(gpu.at))
+        )) &&
+        Array.isArray(disks) && disks.every((disk) =>
+          record(disk) && typeof disk.id === 'string' && disk.id.trim() !== '' && capacity(disk.free, disk.total),
+        )
+      )
+    }
 
-        const schedule = () => {
-          if (disposed) return
-          if (retryTimer !== null) clearTimeout(retryTimer)
-          retryTimer = setTimeout(connect, retryMs)
-          retryMs = Math.min(retryMs * 2, 30000)
+    /** One stream per plugin runtime. The timing adapter uses elapsed client time. */
+    function createLiveFeed({
+      openSource = (url) => new EventSource(url),
+      now = () => performance.now(),
+      setTimer = (callback, delay) => setTimeout(callback, delay),
+      clearTimer = (id) => clearTimeout(id),
+      random = Math.random,
+    } = {}) {
+      const listeners = new Set()
+      let snapshot = { sample: null, status: 'connecting' }
+      let connection = null
+      let timer = null
+      let retryMs = MIN_RETRY_MS
+      let retryAt = 0
+      let lastSampleT = null
+      let disposed = false
+
+      function publish(status, sample = snapshot.sample) {
+        if (status === snapshot.status && sample === snapshot.sample) return
+        snapshot = { sample, status }
+        for (const listener of listeners) listener()
+      }
+
+      function clearScheduledWork() {
+        if (timer === null) return
+        clearTimer(timer.id)
+        timer = null
+      }
+
+      function schedule(callback, delay) {
+        clearScheduledWork()
+        const next = { id: setTimer(() => {
+          if (timer !== next) return
+          timer = null
+          callback()
+        }, delay) }
+        timer = next
+      }
+
+      function retire() {
+        clearScheduledWork()
+        const retired = connection
+        connection = null
+        if (retired === null) return
+        retired.source.onmessage = null
+        retired.source.onerror = null
+        retired.source.close()
+      }
+
+      function retry() {
+        retire()
+        const status = snapshot.sample !== null ? 'stale' : retryMs === MAX_RETRY_MS ? 'failed' : 'reconnecting'
+        const low = Math.max(MIN_RETRY_MS, retryMs * 0.8)
+        const high = Math.min(MAX_RETRY_MS, retryMs * 1.2)
+        const delay = Math.round(low + random() * (high - low))
+        retryMs = Math.min(retryMs * 2, MAX_RETRY_MS)
+        retryAt = now() + delay
+        schedule(connect, delay)
+        publish(status)
+      }
+
+      function watch(connectionAttempt) {
+        schedule(retry, Math.max(0, connectionAttempt.deadline - now()))
+      }
+
+      function connect() {
+        if (disposed || listeners.size === 0 || connection !== null) return
+        const deadline = now() + STALE_AFTER_MS
+        let source
+        try {
+          source = openSource(STREAM_URL)
+        } catch {
+          retry()
+          return
         }
-
-        function connect() {
-          if (disposed) return
-          let opening
-          try {
-            opening = new EventSource(STREAM_URL)
-          } catch {
-            setState((prev) => ({ ...prev, status: 'reconnecting' }))
-            schedule()
+        const opening = { source, deadline, accepted: false, rollbackCandidate: null }
+        connection = opening
+        // HTTP open says nothing about whether the Host is still sampling.
+        source.onerror = () => {
+          if (connection === opening) retry()
+        }
+        source.onmessage = (event) => {
+          if (connection !== opening) return
+          const receivedAt = now()
+          if (receivedAt >= opening.deadline) {
+            retry() // a delayed browser timer can run after queued messages on resume
             return
           }
-          source = opening
-          opening.onopen = () => {
-            retryMs = 1000
-            failures = 0
-            setState((prev) => ({ ...prev, status: 'live' }))
+          let sample
+          try {
+            sample = JSON.parse(event.data)
+          } catch {
+            return
           }
-          opening.onmessage = (event) => {
-            let sample
-            try {
-              sample = JSON.parse(event.data)
-            } catch {
+          if (!isLiveSample(sample)) return
+          if (lastSampleT !== null && sample.t <= lastSampleT) {
+            if (opening.accepted || sample.t === lastSampleT) return
+            const previous = opening.rollbackCandidate
+            if (previous !== null && sample.t <= previous.t) return
+            // A new connection can recover from a Host clock step backwards once
+            // two advancing lower samples arrive separately within its deadline.
+            if (previous === null || receivedAt - previous.receivedAt < MIN_ROLLBACK_FRAME_GAP_MS) {
+              opening.rollbackCandidate = { t: sample.t, receivedAt }
               return
             }
-            failures = 0
-            setState({ sample, status: 'live', lastFrameAt: Date.now() })
           }
-          opening.onerror = () => {
-            failures += 1
-            setState((prev) => ({ ...prev, status: failures > 5 ? 'failed' : 'reconnecting' }))
-            try {
-              opening.close()
-            } catch {
-              /* already closed */
-            }
-            source = null
-            schedule()
-          }
+          lastSampleT = sample.t
+          opening.accepted = true
+          opening.deadline = receivedAt + STALE_AFTER_MS
+          retryMs = MIN_RETRY_MS
+          retryAt = 0
+          watch(opening)
+          publish('live', sample)
         }
+        watch(opening)
+      }
 
-        connect()
-        const watchdog = setInterval(() => {
-          setState((prev) => {
-            if (prev.lastFrameAt === 0 || prev.status !== 'live') return prev
-            if (Date.now() - prev.lastFrameAt <= STALE_AFTER_MS) return prev
-            return { ...prev, status: 'stale' }
-          })
-        }, 1000)
+      function pause() {
+        retire()
+        if (snapshot.status === 'live') publish('stale')
+      }
 
-        return () => {
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          if (disposed) return () => {}
+          const notify = () => listener()
+          listeners.add(notify)
+          if (listeners.size === 1) {
+            const remaining = retryAt - now()
+            if (remaining > 0) schedule(connect, remaining)
+            else connect()
+          }
+          return () => {
+            if (listeners.delete(notify) && listeners.size === 0) pause()
+          }
+        },
+        dispose() {
           disposed = true
-          clearInterval(watchdog)
-          if (retryTimer !== null) clearTimeout(retryTimer)
-          if (source !== null) {
-            try {
-              source.close()
-            } catch {
-              /* already closed */
-            }
-          }
-        }
-      }, [])
-      return state
+          listeners.clear()
+          pause()
+        },
+      }
+    }
+
+    function formatLiveStatus({ sample, status }, t) {
+      if (status === 'live') return ''
+      if (sample === null) return t(status)
+      return `${t(status)} · ${t('lastSample')} ${formatStamp(sample.t)}`
     }
 
     /** Ambient live readout in the composer dock: one compact line plus a history link. */
-    function StatusBar({ translator, onOpenHistory }) {
+    function StatusBar({ translator, liveFeed, onOpenHistory }) {
       const { t } = translator
       useLocaleRevision(translator)
-      const { sample, status } = useLiveSample()
+      const snapshot = React.useSyncExternalStore(liveFeed.subscribe, liveFeed.getSnapshot)
+      const { sample, status } = snapshot
 
       const gpu = sample?.gpu ?? null
       const memUsed = sample?.mem?.used
@@ -344,9 +449,7 @@ window.__ModuleLoader__.load({
       const vramTotal = gpu?.vramTotal
 
       const parts = []
-      if (sample === null) {
-        parts.push(h('span', { key: 'wait' }, t('connecting')))
-      } else {
+      if (sample !== null) {
         parts.push(
           h('span', { key: 'cpu' }, t('cpu'), ' ', h('b', null, formatPercent(sample.cpu?.total))),
         )
@@ -386,8 +489,8 @@ window.__ModuleLoader__.load({
           titleParts.push(`${t('gpu')} ${t('unavailable')}`)
         }
       }
-      const statusKey = status === 'live' ? null : status
-      const statusText = statusKey === null ? '' : t(statusKey)
+      const statusText = formatLiveStatus(snapshot, t)
+      if (statusText !== '') titleParts.push(statusText)
       const hint = titleParts.length > 0 ? titleParts.join(' · ') : t('barLabel')
 
       return h(
@@ -413,22 +516,64 @@ window.__ModuleLoader__.load({
               'aria-label': `${hint}. ${t('openHistory')}`,
             },
             h('span', { className: 'dss-dock__dot', 'data-status': status, 'aria-hidden': true }),
-            h('span', { className: 'dss-dock__readout' }, readout),
-            statusKey === null ? null : h('span', { className: 'dss-dock__status' }, statusText),
+            sample === null ? null : h('span', { className: 'dss-dock__readout' }, readout),
+            statusText === '' ? null : h('span', { className: 'dss-dock__status' }, statusText),
           ),
           h('span', { className: 'dss-sr', role: 'status', 'aria-live': 'polite' }, statusText),
         ),
       )
     }
 
-    /** Which series actually carries finite values in this window. */
+    const sampleStart = (point) => Number.isFinite(point.firstSampleAt) ? point.firstSampleAt : point.t
+    const sampleEnd = (point) => Number.isFinite(point.lastSampleAt) ? point.lastSampleAt : point.t
+    const hasCoverage = (point) => Number.isFinite(point.firstSampleAt) && Number.isFinite(point.lastSampleAt)
+    const percentage = (used, total) => Number.isFinite(used) && Number.isFinite(total) && total > 0
+      ? (used / total) * 100
+      : NaN
+    const vramPercent = (point) => percentage(point?.gpu?.vramUsed, point?.gpu?.vramTotal)
+
+    function formatHistoryTime(t, range, seconds = false) {
+      if (!Number.isFinite(t)) return ''
+      const clock = seconds ? formatClockSeconds(t) : formatClock(t)
+      if (range !== '24h' && range !== '7d') return clock
+      const date = new Date(t)
+      return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
+    }
+
+    const CHART_WIDTH = 640
+    const CHART_PAD_X = 8
+
+    function createHistoryTimeScale(from, until) {
+      const span = Math.max(1, until - from)
+      const plotWidth = CHART_WIDTH - 2 * CHART_PAD_X
+      const clamp = (value) => Math.min(1, Math.max(0, value))
+      return {
+        toX: (t) => CHART_PAD_X + clamp((t - from) / span) * plotWidth,
+        timestampAt: (viewX) => from + clamp((viewX - CHART_PAD_X) / plotWidth) * span,
+      }
+    }
+
+    function nearestHistoryPoint(points, target, usable, bucketMs) {
+      let best = null
+      let nearest = Infinity
+      for (const [index, point] of points.entries()) {
+        if (!usable(point)) continue
+        const end = sampleEnd(point)
+        const distance = Math.max(sampleStart(point) - target, target - end, 0)
+        const tolerance = hasCoverage(point) ? 5000 : bucketMs / 2
+        if (distance <= tolerance && distance < nearest) {
+          best = index
+          nearest = distance
+        }
+      }
+      return best
+    }
+
     function availabilityOf(points) {
       const has = (pick) => points.some((point) => Number.isFinite(pick(point)))
       return {
-        cpu: has((point) => point.cpu?.total),
         gpu: has((point) => point.gpu?.util),
-        mem: has((point) => point.mem?.total),
-        vram: has((point) => point.gpu?.vramTotal),
+        vram: has(vramPercent),
         temp: has((point) => point.gpu?.tempC),
       }
     }
@@ -437,16 +582,23 @@ window.__ModuleLoader__.load({
     function segmentsOf(points, pick, bucketMs) {
       const runs = []
       let current = []
-      let previousT = null
-      const gapMs = Math.max(bucketMs * 2.5, 2000)
+      let previous = null
       for (const point of points) {
-        if (!Number.isFinite(pick(point))) continue
-        if (previousT !== null && point.t - previousT > gapMs) {
-          if (current.length > 0) runs.push(current)
+        if (!Number.isFinite(pick(point))) {
+          if (current.length) runs.push(current)
           current = []
+          previous = null
+          continue
+        }
+        if (previous !== null) {
+          const limit = hasCoverage(previous) && hasCoverage(point) ? 9000 : bucketMs * 1.5
+          if (sampleStart(point) - sampleEnd(previous) > limit) {
+            runs.push(current)
+            current = []
+          }
         }
         current.push(point)
-        previousT = point.t
+        previous = point
       }
       if (current.length > 0) runs.push(current)
       return runs
@@ -456,17 +608,18 @@ window.__ModuleLoader__.load({
      * One SVG line chart over the requested window (not over the data extent),
      * so switching ranges changes the time scale and a gap stays where it was.
      */
-    function LineChart({ points, from, until, bucketMs, series, max, unit, ariaLabel, translator }) {
-      const WIDTH = 640
+    function LineChart({ points, from, until, bucketMs, range, series, max, unit, ariaLabel, translator }) {
+      const WIDTH = CHART_WIDTH
       const HEIGHT = 140
-      const PAD_X = 8
+      const PAD_X = CHART_PAD_X
       const PAD_TOP = 10
       const PAD_BOTTOM = 18
       const [hoverIndex, setHoverIndex] = React.useState(null)
+      const hoverTextId = React.useId()
       const { t } = translator
 
-      const span = Math.max(1, until - from)
-      const x = (t) => PAD_X + ((t - from) / span) * (WIDTH - PAD_X * 2)
+      const time = createHistoryTimeScale(from, until)
+      const x = (point) => time.toX(sampleEnd(point))
       const finiteValues = []
       for (const point of points) {
         for (const entry of series) {
@@ -505,7 +658,7 @@ window.__ModuleLoader__.load({
             children.push(
               h('circle', {
                 key: `${entry.key}-dot-${runIndex}`,
-                cx: x(run[0].t),
+                cx: x(run[0]),
                 cy: y(entry.get(run[0])),
                 r: 1.8,
                 fill: entry.color,
@@ -516,7 +669,7 @@ window.__ModuleLoader__.load({
           const path = run
             .map(
               (point, index) =>
-                `${index === 0 ? 'M' : 'L'}${x(point.t).toFixed(1)},${y(entry.get(point)).toFixed(1)}`,
+                `${index === 0 ? 'M' : 'L'}${x(point).toFixed(1)},${y(entry.get(point)).toFixed(1)}`,
             )
             .join(' ')
           children.push(
@@ -536,7 +689,7 @@ window.__ModuleLoader__.load({
 
       const hovered = hoverIndex === null ? null : points[hoverIndex]
       if (hovered !== undefined && hovered !== null) {
-        const hoverX = x(hovered.t)
+        const hoverX = x(hovered)
         children.push(
           h('line', {
             key: 'hover',
@@ -557,27 +710,29 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const hasReading = (point) => series.some((entry) => Number.isFinite(entry.get(point)))
       const onMove = (event) => {
         const rect = event.currentTarget.getBoundingClientRect()
         if (rect.width <= 0 || points.length === 0) return
-        const targetT = from + ((event.clientX - rect.left) / rect.width) * span
-        let best = 0
-        let bestDelta = Infinity
-        for (let index = 0; index < points.length; index += 1) {
-          const delta = Math.abs(points[index].t - targetT)
-          if (delta < bestDelta) {
-            bestDelta = delta
-            best = index
-          }
-        }
-        setHoverIndex(best)
+        const viewX = (event.clientX - rect.left) * WIDTH / rect.width
+        setHoverIndex(nearestHistoryPoint(points, time.timestampAt(viewX), hasReading, bucketMs))
+      }
+      const onKeyDown = (event) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+        const valid = points.map((point, index) => hasReading(point) ? index : -1).filter((index) => index >= 0)
+        if (valid.length === 0) return
+        event.preventDefault()
+        if (event.key === 'Home') setHoverIndex(valid[0])
+        else if (event.key === 'End') setHoverIndex(valid.at(-1))
+        else if (event.key === 'ArrowRight') setHoverIndex(valid.find((index) => index > (hoverIndex ?? -1)) ?? valid.at(-1))
+        else setHoverIndex(valid.findLast((index) => index < (hoverIndex ?? points.length)) ?? valid[0])
       }
 
       const hoverText =
         hovered === null || hovered === undefined
           ? t('hoverHint')
           : [
-              formatClockSeconds(hovered.t),
+              formatHistoryTime(sampleEnd(hovered), range, true),
               ...series
                 .filter((entry) => Number.isFinite(entry.get(hovered)))
                 .map((entry) => `${entry.label} ${entry.format ? entry.format(entry.get(hovered)) : entry.get(hovered)}`),
@@ -592,9 +747,13 @@ window.__ModuleLoader__.load({
             className: 'dss-chart',
             viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
             role: 'img',
+            tabIndex: 0,
             'aria-label': ariaLabel,
-            onMouseMove: onMove,
-            onMouseLeave: () => setHoverIndex(null),
+            'aria-describedby': hoverTextId,
+            onPointerMove: onMove,
+            onPointerDown: onMove,
+            onPointerLeave: (event) => { if (event.pointerType !== 'touch') setHoverIndex(null) },
+            onKeyDown,
           },
           h('title', { key: 'title' }, ariaLabel),
           children,
@@ -602,9 +761,9 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dss-chart__axisrow' },
-          h('span', null, formatClock(from)),
-          h('span', { className: 'dss-chart__hoverinfo' }, hoverText),
-          h('span', null, formatClock(until)),
+          h('span', null, formatHistoryTime(from, range)),
+          h('span', { id: hoverTextId, className: 'dss-chart__hoverinfo', 'aria-live': 'polite' }, hoverText),
+          h('span', null, formatHistoryTime(until, range)),
         ),
       )
     }
@@ -639,89 +798,125 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function readHistoryPayload(data, range, now) {
+      if (!Array.isArray(data?.points)) throw new Error('Invalid history response')
+      const points = data.points.filter((point) => point != null && Number.isFinite(point.t))
+      const until = Number.isFinite(data.until) ? data.until : now()
+      const windowMs = RANGE_MS[range]
+      const from = Number.isFinite(data.from) && data.from < until ? data.from : until - windowMs
+      return {
+        points,
+        from,
+        until,
+        bucketMs: Number.isFinite(data.bucketMs) && data.bucketMs > 0 ? data.bucketMs : Math.ceil(windowMs / 300),
+        disabled: Boolean(data.disabled),
+        reason: typeof data.reason === 'string' ? data.reason : undefined,
+        lastSampleAt: Number.isFinite(data.lastSampleAt) ? data.lastSampleAt : points.length ? sampleEnd(points.at(-1)) : null,
+      }
+    }
+
+    /** Owns one history request at a time; an older completion cannot publish. */
+    function createHistoryReader({
+      fetchImpl = (url, options) => fetch(url, options),
+      makeAbortController = () => new AbortController(),
+      setTimer = (fn, ms) => setTimeout(fn, ms),
+      clearTimer = (id) => clearTimeout(id),
+      now = () => Date.now(),
+    } = {}) {
+      let snapshot = { range: '1h', payload: null, loading: true, error: null }
+      let active = null
+      const listeners = new Set()
+
+      function publish(next) {
+        snapshot = next
+        for (const listener of listeners) listener()
+      }
+
+      function release(request) {
+        if (active !== request) return false
+        active = null
+        clearTimer(request.timer)
+        request.settle()
+        return true
+      }
+
+      function dispose() {
+        const request = active
+        if (request && release(request)) request.abort.abort()
+      }
+
+      function setRange(range) {
+        if (!Object.hasOwn(RANGE_MS, range)) return Promise.resolve()
+        if (active !== null && active.range === range) return active.completion
+        dispose()
+        const request = { range, abort: makeAbortController(), timer: null, settle: null, completion: null }
+        request.completion = new Promise((resolve) => { request.settle = resolve })
+        active = request
+        request.timer = setTimer(() => {
+          if (!release(request)) return
+          request.abort.abort()
+          publish({ ...snapshot, loading: false, error: 'timeout' })
+        }, 15_000)
+        publish({ range, payload: range === snapshot.range ? snapshot.payload : null, loading: true, error: null })
+        Promise.resolve().then(async () => {
+          if (active !== request) return
+          try {
+            const url = `${HISTORY_URL}?range=${encodeURIComponent(range)}`
+            const response = await fetchImpl(url, { cache: 'no-store', signal: request.abort.signal })
+            if (active !== request) return
+            if (!response.ok) throw new Error(`HTTP ${response.status}`)
+            const data = readHistoryPayload(await response.json(), range, now)
+            if (release(request)) publish({ range, payload: data, loading: false, error: null })
+          } catch (error) {
+            if (release(request)) publish({ ...snapshot, loading: false, error: String(error?.message ?? error) })
+          }
+        })
+        return request.completion
+      }
+
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        setRange,
+        refresh: () => setRange(snapshot.range),
+        dispose,
+      }
+    }
+
     /** The history panel: window selector, coverage facts, charts, disk usage. */
     function HistoryPage({ translator }) {
       const { t } = translator
       useLocaleRevision(translator)
-      const [range, setRange] = React.useState('1h')
-      const [attempt, setAttempt] = React.useState(0)
-      const [state, setState] = React.useState({
-        loading: true,
-        error: null,
-        points: [],
-        from: null,
-        until: null,
-        bucketMs: 60000,
-        disabled: false,
-        reason: undefined,
-        lastWriteAt: null,
-      })
+      const [reader] = React.useState(createHistoryReader)
+      const { range, payload, loading, error } = React.useSyncExternalStore(reader.subscribe, reader.getSnapshot)
       const titleRef = React.useRef(null)
 
       React.useEffect(() => {
         if (titleRef.current) titleRef.current.focus()
-      }, [])
-
-      React.useEffect(() => {
-        let cancelled = false
-        setState((prev) => ({ ...prev, loading: true, error: null }))
-        fetch(`${HISTORY_URL}?range=${encodeURIComponent(range)}`, { cache: 'no-store' })
-          .then((response) => {
-            if (!response.ok) throw new Error(`HTTP ${response.status}`)
-            return response.json()
-          })
-          .then((payload) => {
-            if (cancelled) return
-            const fallbackUntil = Date.now()
-            const windowMs = RANGE_MS[range] ?? RANGE_MS['1h']
-            setState({
-              loading: false,
-              error: null,
-              points: Array.isArray(payload?.points) ? payload.points : [],
-              from: Number.isFinite(payload?.from) ? payload.from : fallbackUntil - windowMs,
-              until: Number.isFinite(payload?.until) ? payload.until : fallbackUntil,
-              bucketMs: Number.isFinite(payload?.bucketMs) ? payload.bucketMs : Math.ceil(windowMs / 300),
-              disabled: Boolean(payload?.disabled),
-              reason: typeof payload?.reason === 'string' ? payload.reason : undefined,
-              lastWriteAt: Number.isFinite(payload?.lastWriteAt) ? payload.lastWriteAt : null,
-            })
-          })
-          .catch((error) => {
-            if (cancelled) return
-            const windowMs = RANGE_MS[range] ?? RANGE_MS['1h']
-            const now = Date.now()
-            setState({
-              loading: false,
-              error: String(error?.message ?? error),
-              points: [],
-              from: now - windowMs,
-              until: now,
-              bucketMs: Math.ceil(windowMs / 300),
-              disabled: false,
-              reason: undefined,
-              lastWriteAt: null,
-            })
-          })
-        return () => {
-          cancelled = true
-        }
-      }, [range, attempt])
+        void reader.refresh()
+        return reader.dispose
+      }, [reader])
 
       // The live hour refreshes itself while the page is visible.
       React.useEffect(() => {
         if (range !== '1h') return undefined
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          setAttempt((value) => value + 1)
+          if (reader.getSnapshot().range === '1h') void reader.refresh()
         }, 30000)
         return () => clearInterval(timer)
-      }, [range])
+      }, [range, reader])
 
-      const points = state.points
-      const from = state.from ?? Date.now() - (RANGE_MS[range] ?? RANGE_MS['1h'])
-      const until = state.until ?? Date.now()
+      const points = payload?.points ?? []
+      const until = payload?.until ?? Date.now()
+      const from = payload?.from ?? until - RANGE_MS[range]
+      const chartWindow = { points, from, until, bucketMs: payload?.bucketMs, range }
       const availability = availabilityOf(points)
-      const lastPoint = points.length > 0 ? points[points.length - 1] : null
+      const lastPoint = points.at(-1)
+      const windowLabel = `${formatHistoryTime(from, range)}–${formatHistoryTime(until, range)}`
       const rangeLabels = { '1h': 'range1h', '6h': 'range6h', '24h': 'range24h', '7d': 'range7d' }
 
       const header = h(
@@ -734,8 +929,8 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dss-page__sub' },
-            `${t('window')} ${formatClock(from)} – ${formatClock(until)}${
-              lastPoint === null ? '' : ` · ${t('lastSample')} ${formatClockSeconds(lastPoint.t)}`
+            `${t('window')} ${windowLabel}${
+              payload?.lastSampleAt == null ? '' : ` · ${t('lastSample')} ${formatHistoryTime(payload.lastSampleAt, range, true)}`
             }`,
           ),
         ),
@@ -751,10 +946,7 @@ window.__ModuleLoader__.load({
                 className: 'dss-range',
                 'data-active': String(value === range),
                 'aria-pressed': value === range,
-                onClick: () => {
-                  if (value === range) setAttempt((current) => current + 1)
-                  else setRange(value)
-                },
+                onClick: () => { void reader.setRange(value) },
               },
               t(rangeLabels[value]),
             ),
@@ -764,7 +956,7 @@ window.__ModuleLoader__.load({
             {
               type: 'button',
               className: 'dss-range',
-              onClick: () => setAttempt((current) => current + 1),
+              onClick: () => { void reader.refresh() },
               title: t('refresh'),
             },
             t('refresh'),
@@ -773,13 +965,23 @@ window.__ModuleLoader__.load({
       )
 
       const notices = []
-      if (state.disabled) {
+      if (payload?.disabled) {
         notices.push(
           h('div', { className: 'dss-notice', key: 'disabled' }, t('disabledStorage')),
         )
       }
-      if (state.reason === 'unreadable') {
+      if (payload?.reason === 'unreadable') {
         notices.push(h('div', { className: 'dss-notice dss-notice--error', key: 'unreadable' }, t('unreadableStorage')))
+      }
+      if (loading && payload !== null) {
+        notices.push(h('div', { className: 'dss-notice', key: 'refreshing', role: 'status' }, t('refreshing')))
+      }
+      if (error !== null) {
+        const message = error === 'timeout' ? t('historyTimeout') : `${t('loadFailed')}: ${error}`
+        notices.push(h('div', { className: 'dss-notice dss-notice--error', key: 'error', role: 'status' },
+          message,
+          h('button', { type: 'button', className: 'dss-retry', onClick: () => { void reader.refresh() } }, t('retry')),
+        ))
       }
 
       const cpuSeries = [
@@ -805,7 +1007,7 @@ window.__ModuleLoader__.load({
           key: 'mem',
           label: t('mem'),
           color: 'var(--dsw-alias-brand-primary)',
-          get: (point) => (point.mem?.total > 0 ? (point.mem.used / point.mem.total) * 100 : NaN),
+          get: (point) => percentage(point?.mem?.used, point?.mem?.total),
           format: formatPercent,
         },
       ]
@@ -814,8 +1016,7 @@ window.__ModuleLoader__.load({
           key: 'vram',
           label: t('vram'),
           color: 'var(--dsw-alias-brand-primary)',
-          get: (point) =>
-            point.gpu?.vramTotal > 0 ? (point.gpu.vramUsed / point.gpu.vramTotal) * 100 : NaN,
+          get: vramPercent,
           format: formatPercent,
         },
       ]
@@ -830,12 +1031,8 @@ window.__ModuleLoader__.load({
       ]
       const lastCpu = lastPoint?.cpu?.total
       const lastGpu = availability.gpu ? lastPoint?.gpu?.util : null
-      const lastMemPercent =
-        lastPoint?.mem?.total > 0 ? (lastPoint.mem.used / lastPoint.mem.total) * 100 : null
-      const lastVramPercent =
-        availability.vram && lastPoint?.gpu?.vramTotal > 0
-          ? (lastPoint.gpu.vramUsed / lastPoint.gpu.vramTotal) * 100
-          : null
+      const lastMemPercent = percentage(lastPoint?.mem?.used, lastPoint?.mem?.total)
+      const lastVramPercent = vramPercent(lastPoint)
       const cpuLatest = formatPercent(lastCpu)
       const gpuLatest = formatPercent(lastGpu)
       const memLatest = `${formatPercent(lastMemPercent)} · ${formatGiB(lastPoint?.mem?.used)} / ${formatGiB(
@@ -846,21 +1043,10 @@ window.__ModuleLoader__.load({
       )} / ${formatVram(lastPoint?.gpu?.vramTotal)}`
 
       let body
-      if (state.error !== null) {
-        body = h(
-          'div',
-          { className: 'dss-card dss-empty' },
-          h('span', { className: 'dss-error' }, `${t('loadFailed')}: ${state.error}`),
-          h(
-            'button',
-            { type: 'button', className: 'dss-retry', onClick: () => setAttempt((value) => value + 1) },
-            t('retry'),
-          ),
-        )
-      } else if (state.loading && points.length === 0) {
-        body = h('div', { className: 'dss-card dss-empty' }, t('loading'))
+      if (loading && payload === null) {
+        body = h('div', { className: 'dss-card dss-empty', role: 'status' }, t('loading'))
       } else if (points.length === 0) {
-        body = h('div', { className: 'dss-card dss-empty' }, t('empty'))
+        body = error !== null || payload?.reason === 'unreadable' ? null : h('div', { className: 'dss-card dss-empty' }, t('empty'))
       } else {
         const singlePoint = points.length === 1
         body = h(
@@ -876,14 +1062,11 @@ window.__ModuleLoader__.load({
               legend: [{ label: t('cpu'), color: 'var(--dsw-alias-brand-primary)' }],
             },
             h(LineChart, {
-              points,
-              from,
-              until,
-              bucketMs: state.bucketMs,
+              ...chartWindow,
               max: 100,
               unit: '%',
               series: cpuSeries,
-              ariaLabel: `${t('cpuTitle')} ${formatClock(from)}–${formatClock(until)}`,
+              ariaLabel: `${t('cpuTitle')} ${windowLabel}`,
               translator,
             }),
           ),
@@ -897,14 +1080,11 @@ window.__ModuleLoader__.load({
                   legend: [{ label: t('gpu'), color: 'var(--dsw-alias-brand-primary)' }],
                 },
                 h(LineChart, {
-                  points,
-                  from,
-                  until,
-                  bucketMs: state.bucketMs,
+                  ...chartWindow,
                   max: 100,
                   unit: '%',
                   series: gpuSeries,
-                  ariaLabel: `${t('gpuTitle')} ${formatClock(from)}–${formatClock(until)}`,
+                  ariaLabel: `${t('gpuTitle')} ${windowLabel}`,
                   translator,
                 }),
               )
@@ -918,14 +1098,11 @@ window.__ModuleLoader__.load({
               legend: memSeries.map((entry) => ({ label: entry.label, color: entry.color })),
             },
             h(LineChart, {
-              points,
-              from,
-              until,
-              bucketMs: state.bucketMs,
+              ...chartWindow,
               max: 100,
               unit: '%',
               series: memSeries,
-              ariaLabel: `${t('memory')} ${formatClock(from)}–${formatClock(until)}`,
+              ariaLabel: `${t('memory')} ${windowLabel}`,
               translator,
             }),
           ),
@@ -939,14 +1116,11 @@ window.__ModuleLoader__.load({
                   legend: [{ label: t('vram'), color: 'var(--dsw-alias-brand-primary)' }],
                 },
                 h(LineChart, {
-                  points,
-                  from,
-                  until,
-                  bucketMs: state.bucketMs,
+                  ...chartWindow,
                   max: 100,
                   unit: '%',
                   series: vramSeries,
-                  ariaLabel: `${t('vramTitle')} ${formatClock(from)}–${formatClock(until)}`,
+                  ariaLabel: `${t('vramTitle')} ${windowLabel}`,
                   translator,
                 }),
               )
@@ -961,19 +1135,16 @@ window.__ModuleLoader__.load({
                   legend: [{ label: t('temp'), color: 'var(--dsw-alias-label-primary)' }],
                 },
                 h(LineChart, {
-                  points,
-                  from,
-                  until,
-                  bucketMs: state.bucketMs,
+                  ...chartWindow,
                   max: 100,
                   unit: '°',
                   series: tempSeries,
-                  ariaLabel: `${t('temperature')} ${formatClock(from)}–${formatClock(until)}`,
+                  ariaLabel: `${t('temperature')} ${windowLabel}`,
                   translator,
                 }),
               )
             : null,
-          availability.gpu
+          availability.gpu || availability.vram || availability.temp
             ? null
             : h('div', { className: 'dss-notice' }, `${t('gpu')}: ${t('gpuUnavailable')}`),
           h(
@@ -1050,7 +1221,18 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
+      createLiveFeed,
+      createHistoryReader,
+      createHistoryTimeScale,
+      formatHistoryTime,
+      nearestHistoryPoint,
+      segmentsOf,
+      vramPercent,
+      formatLiveStatus,
+      HISTORY_URL,
       apply(ctx) {
+        const liveFeed = createLiveFeed()
+        ctx.effect(() => liveFeed.dispose)
         const translator = createTranslator(ctx)
         if (translator.disposers.length > 0) {
           ctx.effect(() => () => {
@@ -1077,7 +1259,7 @@ window.__ModuleLoader__.load({
               order: 40,
               label: () => translator.t('barLabel'),
             },
-            () => h(StatusBar, { translator, onOpenHistory: openHistory }),
+            () => h(StatusBar, { translator, liveFeed, onOpenHistory: openHistory }),
           ),
         )
 
