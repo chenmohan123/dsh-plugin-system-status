@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { aggregate, createHistoryStore, downsample, parseLines } from '../host/history.js'
@@ -13,6 +13,28 @@ const sampleAt = (t, overrides = {}) => ({
   disks: [{ id: 'C:', total: 1000, free: 500 }],
   ...overrides,
 })
+
+const DAY_MS = 86_400_000
+const HOUR_MS = 3_600_000
+
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-status-'))
+  let store
+  t.after(async () => {
+    await store?.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  return {
+    dir,
+    createStore(options) {
+      store = createHistoryStore({ dir, flushMs: 60_000, ...options })
+      return store
+    },
+    write(name, ...samples) {
+      return writeFile(join(dir, name), samples.map((sample) => JSON.stringify(sample)).join('\n'))
+    },
+  }
+}
 
 test('parseLines skips malformed and schema-incompatible lines', () => {
   const text = [
@@ -131,4 +153,242 @@ test('gpu fields are averaged only over the samples that carry them', () => {
   assert.equal(bucket.gpu.util, 15)
   assert.equal(bucket.gpu.tempC, 40, 'a missing reading does not average in as zero')
   assert.equal(bucket.gpu.powerW, 20)
+})
+
+test('prune preserves the local day that still overlaps the seven-day window', async (t) => {
+  const { dir, createStore, write } = await fixture(t)
+  const cutoff = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-01-31.jsonl', sampleAt(cutoff - DAY_MS))
+  await write('2026-02-01.jsonl', sampleAt(cutoff - 1), sampleAt(cutoff))
+
+  const store = createStore({ now: () => cutoff + 7 * DAY_MS })
+  await store.prune()
+  assert.deepEqual(await readdir(dir), ['2026-02-01.jsonl'])
+  const result = await store.read('7d')
+  assert.deepEqual(result.points.map((point) => point.t), [cutoff])
+  assert.equal(result.lastSampleAt, cutoff)
+})
+
+test('prune leaves files whose names do not describe a valid calendar day', async (t) => {
+  const { dir, createStore, write } = await fixture(t)
+  await write('2026-02-31.jsonl')
+  const store = createStore({ now: () => new Date(2026, 3, 1).getTime() })
+  await store.prune()
+  assert.deepEqual(await readdir(dir), ['2026-02-31.jsonl'])
+})
+
+test('an idle store prunes again when a local day has fully expired', async (t) => {
+  const { dir, createStore, write } = await fixture(t)
+  const dayEnd = new Date(2026, 1, 2).getTime()
+  let clock = new Date(2026, 1, 1).getTime() + 7 * DAY_MS - 1
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  await write('2026-02-01.jsonl', sampleAt(dayEnd - 1))
+  const store = createStore({ now: () => clock, flushMs: 5000 })
+  await store.prune()
+  assert.deepEqual(await readdir(dir), ['2026-02-01.jsonl'])
+
+  clock = dayEnd + 7 * DAY_MS
+  t.mock.timers.tick(5000)
+  await store.flush()
+  assert.deepEqual(await readdir(dir), [])
+})
+
+test('a flush writes each sample to its local date across midnight', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  const midnight = new Date(2026, 1, 2).getTime()
+  const before = sampleAt(midnight - 1000)
+  const after = sampleAt(midnight + 1000)
+  const store = createStore({ now: () => after.t })
+  store.push(before)
+  store.push(after)
+  await store.flush()
+
+  assert.deepEqual((await readdir(dir)).sort(), ['2026-02-01.jsonl', '2026-02-02.jsonl'])
+  assert.equal(await readFile(join(dir, '2026-02-01.jsonl'), 'utf8'), `${JSON.stringify(before)}\n`)
+  assert.equal(await readFile(join(dir, '2026-02-02.jsonl'), 'utf8'), `${JSON.stringify(after)}\n`)
+})
+
+test('read uses the true timestamp of a row in a legacy next-day file', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 23, 59).getTime()
+  const last = until - 1000
+  await write('2026-02-02.jsonl', sampleAt(last), sampleAt(until + 120_000))
+
+  const result = await createStore({ now: () => until }).read()
+  assert.equal(result.points.length, 1)
+  assert.equal(result.points[0].t, last)
+  assert.equal(result.points[0].firstSampleAt, last)
+  assert.equal(result.points[0].lastSampleAt, last)
+  assert.equal(result.lastSampleAt, last)
+})
+
+test('read includes late samples on a 25-hour local day', async (t) => {
+  const previous = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  })
+  const { createStore, write } = await fixture(t)
+  const late = Date.parse('2026-11-02T04:55:00Z') // Nov 1, 23:55 EST
+  const until = Date.parse('2026-11-02T05:50:00Z') // Nov 2, 00:50 EST
+  await write('2026-11-01.jsonl', sampleAt(late))
+
+  const result = await createStore({ now: () => until }).read()
+  assert.deepEqual(result.points.map((point) => point.t), [late])
+})
+
+test('malformed optional metrics do not prevent aggregation of valid readings', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write(
+    '2026-02-01.jsonl',
+    sampleAt(until - 1000, { cpu: { total: 30 }, disks: { id: 'C:', total: 1000, free: 500 } }),
+    sampleAt(until - 3000, {
+      gpu: { util: null, vramUsed: 'unknown', tempC: 41, powerW: [] },
+      disks: [
+        null,
+        { id: 'D:', total: 'wrong', free: 100 },
+        { id: 'not-a-drive', total: 1000, free: 500 },
+        { id: 'C:', total: 1000, free: 500 },
+      ],
+    }),
+  )
+
+  const result = await createStore({ now: () => until }).read()
+  assert.deepEqual(result.points, [{
+    t: until - 1000,
+    firstSampleAt: until - 3000,
+    lastSampleAt: until - 1000,
+    cpu: { total: 20, perCore: [] },
+    mem: { used: 100, total: 200 },
+    gpu: { util: null, vramUsed: null, vramTotal: null, tempC: 41, powerW: null },
+    disks: [{ id: 'C:', total: 1000, free: 500 }],
+  }])
+  assert.equal(result.lastSampleAt, until - 1000)
+})
+
+test('malformed required metrics do not contribute to history coverage', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await writeFile(join(dir, '2026-02-01.jsonl'), [
+    JSON.stringify(sampleAt(until - 4000)),
+    JSON.stringify(sampleAt(until - 3000, { mem: { total: 200 } })),
+    JSON.stringify(sampleAt(until - 2000, { cpu: { total: 'overflow' } })).replace('"overflow"', '1e309'),
+  ].join('\n'))
+
+  const result = await createStore({ now: () => until }).read()
+  assert.equal(result.points.length, 1)
+  assert.equal(result.points[0].cpu.total, 10)
+  assert.equal(result.points[0].mem.used, 100)
+  assert.equal(result.points[0].firstSampleAt, until - 4000)
+  assert.equal(result.lastSampleAt, until - 4000)
+})
+
+test('read keeps dense bucket coverage inside inclusive window endpoints', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime() + 777
+  const from = until - HOUR_MS
+  await write('2026-02-01.jsonl',
+    sampleAt(from - 1, { cpu: { total: 99 } }),
+    ...Array.from({ length: 3601 }, (_, index) => sampleAt(from + index * 1000)),
+    sampleAt(until + 1, { cpu: { total: 99 } }),
+  )
+
+  const { points, bucketMs, lastSampleAt } = await createStore({ now: () => until, maxPoints: 600 }).read()
+  assert.equal(points.length, 300)
+  assert.equal(bucketMs, 12_000)
+  assert.equal(points[0].firstSampleAt, from)
+  assert.equal(points[0].lastSampleAt, from + 11_000)
+  assert.equal(points.at(-1).firstSampleAt, until - 12_000)
+  assert.equal(lastSampleAt, until)
+  assert.ok(points.every((point) =>
+    point.firstSampleAt >= from && point.firstSampleAt <= point.t &&
+    point.t === point.lastSampleAt && point.lastSampleAt <= until && point.cpu.total === 10,
+  ))
+})
+
+test('the inclusive end joins the final bucket when minimum bucket width applies', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl', sampleAt(until - 2000), sampleAt(until - 1000), sampleAt(until))
+
+  const { points } = await createStore({ now: () => until, rangeMs: { '1h': 2000 } }).read()
+  assert.deepEqual(points.map(({ firstSampleAt, lastSampleAt }) => [firstSampleAt, lastSampleAt]), [
+    [until - 2000, until - 2000],
+    [until - 1000, until],
+  ])
+})
+
+test('read recovers after an oversized malformed line and accepts a final row without a newline', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  const first = sampleAt(until - 30_000)
+  const last = sampleAt(until - 1000)
+  await writeFile(join(dir, '2026-02-01.jsonl'), `${JSON.stringify(first)}\r\n${'x'.repeat(1024 * 1024)}\n${JSON.stringify(last)}`)
+
+  const result = await createStore({ now: () => until }).read()
+  assert.deepEqual(result.points.map((point) => point.t), [first.t, last.t])
+})
+
+test('read reports an unreadable candidate file while returning other history', async (t) => {
+  const { dir, createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 2, 0, 5).getTime()
+  await mkdir(join(dir, '2026-02-02.jsonl'))
+  await write('2026-02-01.jsonl', sampleAt(until - 600_000))
+
+  const result = await createStore({ now: () => until }).read()
+  assert.equal(result.reason, 'unreadable')
+  assert.equal(result.disabled, false)
+  assert.equal(result.points.length, 1)
+})
+
+test('read ignores far-future date files when reporting an empty window', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  await mkdir(join(dir, '2026-03-01.jsonl'))
+  const result = await createStore({ now: () => new Date(2026, 1, 1, 12).getTime() }).read()
+  assert.deepEqual(result.points, [])
+  assert.equal(result.reason, undefined)
+  assert.equal(result.lastSampleAt, null)
+})
+
+test('unsupported range names use the default one-hour window', async (t) => {
+  const { createStore } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  const result = await createStore({ now: () => until }).read('constructor')
+  assert.equal(result.from, until - HOUR_MS)
+})
+
+test('read rejects an already aborted request', async (t) => {
+  const { createStore } = await fixture(t)
+  const store = createStore()
+  await assert.rejects(store.read('7d', { signal: AbortSignal.abort() }), { name: 'AbortError' })
+})
+
+test('read rejects cancellation after starting', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl', sampleAt(until - 1000))
+  const controller = new AbortController()
+  const reading = createStore({ now: () => until }).read('1h', { signal: controller.signal })
+  controller.abort()
+  await assert.rejects(reading, { name: 'AbortError' })
+})
+
+test('repeated close calls wait for a flush that already drained the buffer', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  const now = new Date(2026, 1, 1, 12).getTime()
+  const sample = sampleAt(now)
+  const store = createStore({ now: () => now })
+  store.push(sample)
+  const writing = store.flush()
+  await Promise.resolve()
+
+  try {
+    await Promise.all([store.close(), store.close()])
+    assert.equal(store.lastWriteAt, now)
+    assert.equal(await readFile(join(dir, '2026-02-01.jsonl'), 'utf8'), `${JSON.stringify(sample)}\n`)
+  } finally {
+    await writing
+  }
 })
