@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "系统状态",
-    "description": "在对话页输入框下方常驻显示 CPU、内存、GPU、显存与 GPU 温度，并从左侧栏进入 CPU、内存、显存、磁盘与温度的历史曲线。历史仅在 DSH 运行时采样。",
-    "detail": "docs/DETAIL.md"
+    "description": "在普通会话的输入框下方查看 CPU、内存和 NVIDIA GPU 读数。点击左侧栏的「系统状态」可打开历史曲线和磁盘容量。读数来自 DSH Host，历史在 DSH 运行期间记录。"
   }
 }
