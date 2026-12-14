@@ -2,47 +2,57 @@ import { spawn } from 'node:child_process'
 
 /** Fields requested from nvidia-smi, in the order the CSV line reports them. */
 const GPU_FIELDS = [
-  'name',
+  'index',
   'memory.used',
   'memory.total',
   'utilization.gpu',
   'temperature.gpu',
   'power.draw',
-  'fan.speed',
 ]
+const MAX_LINE_CHARS = 4096
 
-/**
- * Parse one `--format=csv,noheader,nounits` line from nvidia-smi into a GPU
- * sample. Unavailable numeric fields become null; a line without a usable
- * utilization or total VRAM is not a sample.
- * @param {string} line raw CSV line
- * @returns {{util: number, vramUsed: number, vramTotal: number, tempC: number | null, powerW: number | null} | null}
- */
-export function parseGpuLine(line) {
+function gpuNumber(text, min = 0, max = Infinity) {
+  if (text === '') return null
+  const value = Number(text)
+  return Number.isFinite(value) && value >= min && value <= max ? value : null
+}
+
+function parseGpuRow(line) {
   if (typeof line !== 'string') return null
   const parts = line.trim().split(',').map((part) => part.trim())
-  if (parts.length < GPU_FIELDS.length) return null
-  const number = (text) => {
-    const value = Number(text)
-    return Number.isFinite(value) ? value : null
+  const [device, used, capacity, utilization, temperature, power] = parts
+  const index = /^\d+$/.test(device) ? Number(device) : null
+  // The standalone parser also accepts legacy rows with a name and fan column.
+  const legacy = parts.length === GPU_FIELDS.length + 1 && device !== ''
+  if (!legacy && (parts.length !== GPU_FIELDS.length || !Number.isSafeInteger(index))) return null
+
+  const vramTotal = gpuNumber(capacity)
+  const sample = {
+    util: gpuNumber(utilization, 0, 100),
+    vramUsed: gpuNumber(used),
+    vramTotal: vramTotal > 0 ? vramTotal : null,
+    tempC: gpuNumber(temperature, -Infinity),
+    powerW: gpuNumber(power),
   }
-  const vramUsed = number(parts[1])
-  const vramTotal = number(parts[2])
-  const util = number(parts[3])
-  if (util === null || vramTotal === null || vramTotal <= 0) return null
   return {
-    util,
-    vramUsed: vramUsed ?? 0,
-    vramTotal,
-    tempC: number(parts[4]),
-    powerW: number(parts[5]),
+    index,
+    sample: Object.values(sample).some((value) => value !== null) ? sample : null,
   }
 }
 
 /**
- * A persistent nvidia-smi sampler. It keeps one `--loop-ms` child alive and
- * caches the newest parsed sample, so a tick costs nothing when the child is
- * healthy and a missing driver only degrades GPU data to null.
+ * Parse one `--format=csv,noheader,nounits` row from nvidia-smi. Individual
+ * fields can be null and a row with no usable metrics has no sample.
+ * @param {string} line raw CSV line
+ * @returns {{util: number | null, vramUsed: number | null, vramTotal: number | null, tempC: number | null, powerW: number | null} | null}
+ */
+export function parseGpuLine(line) {
+  return parseGpuRow(line)?.sample ?? null
+}
+
+/**
+ * A persistent nvidia-smi sampler. It caches the newest reading from the
+ * lowest index seen by its current `--loop-ms` child.
  * @param {{command?: string, intervalMs?: number, retryMs?: number}} [options]
  * @returns {{read: () => object | null, stop: () => void}}
  */
@@ -53,11 +63,9 @@ export function createGpuSource({
   spawnImpl = spawn,
 } = {}) {
   let latest = null
-  let latestAt = 0
   let child = null
   let retryTimer = null
   let stopped = false
-  let buffer = ''
 
   const scheduleRetry = () => {
     if (stopped || retryTimer !== null) return
@@ -86,27 +94,40 @@ export function createGpuSource({
       return
     }
     child = started
-    started.on('error', () => {
-      if (child === started) child = null
+    let selectedIndex = Infinity
+    let pending = ''
+    const onEnd = () => {
+      if (child !== started) return
+      child = null
+      latest = null
+      pending = ''
       scheduleRetry()
-    })
-    started.on('exit', () => {
-      if (child === started) child = null
-      scheduleRetry()
-    })
+    }
+    started.on('error', onEnd)
+    started.on('exit', onEnd)
     started.stdout?.setEncoding('utf8')
     started.stdout?.on('data', (chunk) => {
-      buffer += chunk
-      let at = buffer.indexOf('\n')
-      while (at !== -1) {
-        const line = buffer.slice(0, at)
-        buffer = buffer.slice(at + 1)
-        const parsed = parseGpuLine(line)
-        if (parsed !== null) {
-          latest = parsed
-          latestAt = Date.now()
+      if (child !== started) return
+      let from = 0
+      while (from < chunk.length) {
+        const newline = chunk.indexOf('\n', from)
+        const end = newline === -1 ? chunk.length : newline
+        // After an oversized row, discard the remainder through its newline.
+        if (pending !== null) {
+          pending = pending.length + end - from <= MAX_LINE_CHARS
+            ? pending + chunk.slice(from, end)
+            : null
         }
-        at = buffer.indexOf('\n')
+        if (newline === -1) break
+
+        const row = pending === null ? null : parseGpuRow(pending)
+        if (row && Number.isSafeInteger(row.index) && row.index <= selectedIndex) {
+          // Keep the lowest device index seen for this child, independent of row order.
+          selectedIndex = row.index
+          latest = row.sample === null ? null : { ...row.sample, at: Date.now() }
+        }
+        pending = ''
+        from = newline + 1
       }
     })
   }
@@ -114,20 +135,20 @@ export function createGpuSource({
   spawnChild()
 
   return {
-    read: () => (latest === null ? null : { ...latest, at: latestAt }),
+    read: () => (latest === null ? null : { ...latest }),
     stop() {
       stopped = true
       if (retryTimer !== null) {
         clearTimeout(retryTimer)
         retryTimer = null
       }
-      if (child !== null) {
-        try {
-          child.kill()
-        } catch {
-          /* already gone */
-        }
-        child = null
+      const running = child
+      child = null
+      latest = null
+      try {
+        running?.kill()
+      } catch {
+        /* already gone */
       }
     },
   }
