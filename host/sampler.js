@@ -135,13 +135,11 @@ export function createSampler({
     prevCpus = nextCpus
     const t = now()
     const memTotal = os.totalmem()
-    const gpuSample = gpu === null ? null : gpu.read(gpuStaleMs)
-    const gpuAge = Number.isFinite(gpuSample?.at) ? t - gpuSample.at : 0
     return {
       t,
       cpu,
       mem: { used: memTotal - os.freemem(), total: memTotal },
-      gpu: gpuAge < 0 || gpuAge > gpuStaleMs ? null : gpuSample,
+      gpu: gpu?.read(gpuStaleMs) ?? null,
       disks: active?.disks ?? [],
     }
   }

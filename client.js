@@ -570,18 +570,24 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function coverageOf(point) {
+    function coverageOf(point, intervals = point.coverage) {
       const first = sampleStart(point)
       const last = sampleEnd(point)
-      if (!Array.isArray(point.coverage)) return [[first, last]]
-      return point.coverage.filter((interval) => Array.isArray(interval) && Number.isFinite(interval[0]) &&
+      if (!Array.isArray(intervals)) return [[first, last]]
+      return intervals.filter((interval) => Array.isArray(interval) && Number.isFinite(interval[0]) &&
         Number.isFinite(interval[1]) && interval[0] >= first && interval[1] <= last && interval[0] <= interval[1])
     }
 
-    function nearestCoverageTime(point, target) {
+    function gpuHistoryCoverage(point, field) {
+      const coverage = point.gpu?.coverage
+      if (coverage === undefined) return [[sampleEnd(point), sampleEnd(point)]]
+      return coverageOf(point, coverage?.[field] ?? [])
+    }
+
+    function nearestCoverageTime(point, target, intervals = coverageOf) {
       let best = null
       let nearest = Infinity
-      for (const [start, end] of coverageOf(point)) {
+      for (const [start, end] of intervals(point)) {
         const time = Math.min(end, Math.max(start, target))
         const distance = Math.abs(time - target)
         if (distance < nearest) {
@@ -592,17 +598,17 @@ window.__ModuleLoader__.load({
       return best
     }
 
-    function historyPointAt(points, time, usable) {
+    function historyPointAt(points, time, usable, intervals = coverageOf) {
       if (time === null) return null
-      return points.find((point) => usable(point) && nearestCoverageTime(point, time) === time) ?? null
+      return points.find((point) => usable(point) && nearestCoverageTime(point, time, intervals) === time) ?? null
     }
 
-    function nearestHistoryPoint(points, target, usable, bucketMs, hitTolerance = 0) {
+    function nearestHistoryPoint(points, target, usable, bucketMs, hitTolerance = 0, intervals = coverageOf) {
       let best = null
       let nearest = Infinity
       for (const [index, point] of points.entries()) {
         if (!usable(point)) continue
-        const time = nearestCoverageTime(point, target)
+        const time = nearestCoverageTime(point, target, intervals)
         if (time === null) continue
         const distance = Math.abs(time - target)
         const tolerance = hasCoverage(point) ? hitTolerance : Math.max(hitTolerance, bucketMs / 2)
@@ -624,7 +630,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Split points into runs so a recording gap breaks the line. */
-    function segmentsOf(points, pick, bucketMs) {
+    function segmentsOf(points, pick, bucketMs, intervals = coverageOf) {
       const runs = []
       let current = []
       let previous = null
@@ -635,7 +641,7 @@ window.__ModuleLoader__.load({
           previous = null
           continue
         }
-        for (const [start, end] of coverageOf(point)) {
+        for (const [start, end] of intervals(point)) {
           if (previous !== null) {
             const limit = hasCoverage(previous.point) && hasCoverage(point) ? 9000 : bucketMs * 1.5
             if (start - previous.end > limit) {
@@ -649,6 +655,34 @@ window.__ModuleLoader__.load({
       }
       if (current.length > 0) runs.push(current)
       return runs
+    }
+
+    function historySeriesPaths(points, pick, bucketMs, toX, toY, intervals = coverageOf) {
+      const lines = []
+      const marks = []
+      let lastMarkedX
+      for (const run of segmentsOf(points, pick, bucketMs, intervals)) {
+        const start = run[0]
+        const end = run.at(-1)
+        const lastX = Math.round(toX(end.end))
+        if (lastX === Math.round(toX(start.end))) {
+          // Fragmentation below one plot pixel only needs a single mark.
+          if (lastMarkedX !== lastX) {
+            const y = toY(pick(end.point)).toFixed(1)
+            marks.push(`M${lastX - 0.4},${y}h0.8`)
+            lastMarkedX = lastX
+          }
+          continue
+        }
+        let previous = ''
+        for (const { point, end: t } of run) {
+          const position = `${Math.round(toX(t))},${toY(pick(point)).toFixed(1)}`
+          if (position === previous) continue
+          lines.push(`${previous === '' ? 'M' : 'L'}${position}`)
+          previous = position
+        }
+      }
+      return { lines: lines.join(' '), marks: marks.join(' ') }
     }
 
     /**
@@ -665,9 +699,14 @@ window.__ModuleLoader__.load({
       const hoverTextId = React.useId()
       const { t } = translator
 
-      const time = createHistoryTimeScale(from, until)
+      const time = React.useMemo(() => createHistoryTimeScale(from, until), [from, until])
       const labelTime = (timestamp, seconds = false) => formatHistoryTime(timestamp, range, seconds, historyNeedsDate(range, from, until))
       const hasReading = (point) => series.some((entry) => Number.isFinite(entry.get(point)))
+      const coverageByPoint = React.useMemo(() => {
+        const intervalsFor = series[0]?.coverage ?? coverageOf
+        return new Map(points.map((point) => [point, intervalsFor(point)]))
+      }, [points, series])
+      const intervals = (point) => coverageByPoint.get(point) ?? []
       const finiteValues = []
       for (const point of points) {
         for (const entry of series) {
@@ -676,8 +715,12 @@ window.__ModuleLoader__.load({
         }
       }
       const ceiling = max ?? Math.max(10, Math.ceil((Math.max(...finiteValues, 0) * 1.1) / 10) * 10)
-      const y = (value) =>
-        HEIGHT - PAD_BOTTOM - (Math.min(Math.max(value, 0), ceiling) / ceiling) * (HEIGHT - PAD_TOP - PAD_BOTTOM)
+      const y = React.useCallback((value) =>
+        HEIGHT - PAD_BOTTOM - (Math.min(Math.max(value, 0), ceiling) / ceiling) * (HEIGHT - PAD_TOP - PAD_BOTTOM), [ceiling])
+      const seriesPaths = React.useMemo(() => series.map((entry) => [
+        entry,
+        historySeriesPaths(points, entry.get, bucketMs, time.toX, y, entry.coverage),
+      ]), [series, points, bucketMs, time, y])
 
       const children = []
       for (const fraction of [0, 0.5, 1]) {
@@ -693,42 +736,23 @@ window.__ModuleLoader__.load({
         }))
       }
 
-      for (const entry of series) {
-        for (const [runIndex, run] of segmentsOf(points, entry.get, bucketMs).entries()) {
-          if (run.length === 1) {
-            children.push(
-              h('circle', {
-                key: `${entry.key}-dot-${runIndex}`,
-                cx: time.toX(run[0].end),
-                cy: y(entry.get(run[0].point)),
-                r: 1.8,
-                fill: entry.color,
-              }),
-            )
-            continue
-          }
-          const path = run
-            .map(
-              ({ point, end }, index) =>
-                `${index === 0 ? 'M' : 'L'}${time.toX(end).toFixed(1)},${y(entry.get(point)).toFixed(1)}`,
-            )
-            .join(' ')
-          children.push(
-            h('path', {
-              key: `${entry.key}-${runIndex}`,
-              d: path,
-              fill: 'none',
-              stroke: entry.color,
-              strokeWidth: 1.6,
-              strokeLinejoin: 'round',
-              strokeLinecap: 'round',
-              vectorEffect: 'non-scaling-stroke',
-            }),
-          )
+      for (const [entry, paths] of seriesPaths) {
+        for (const [kind, path] of Object.entries(paths)) {
+          if (path === '') continue
+          children.push(h('path', {
+            key: `${entry.key}-${kind}`,
+            d: path,
+            fill: 'none',
+            stroke: entry.color,
+            strokeWidth: kind === 'marks' ? 2.4 : 1.6,
+            strokeLinejoin: 'round',
+            strokeLinecap: 'round',
+            vectorEffect: 'non-scaling-stroke',
+          }))
         }
       }
 
-      const hovered = historyPointAt(points, selectedTime, hasReading)
+      const hovered = historyPointAt(points, selectedTime, hasReading, intervals)
       if (hovered !== null) {
         const hoverX = time.toX(selectedTime)
         children.push(
@@ -757,12 +781,12 @@ window.__ModuleLoader__.load({
         const viewX = (event.clientX - rect.left) * WIDTH / rect.width
         const timestamp = time.timestampAt(viewX)
         const hitTolerance = time.millisecondsForPixels(6, rect.width)
-        const nearest = nearestHistoryPoint(points, timestamp, hasReading, bucketMs, hitTolerance)
-        setSelectedTime(nearest === null ? null : nearestCoverageTime(points[nearest], timestamp))
+        const nearest = nearestHistoryPoint(points, timestamp, hasReading, bucketMs, hitTolerance, intervals)
+        setSelectedTime(nearest === null ? null : nearestCoverageTime(points[nearest], timestamp, intervals))
       }
       const onKeyDown = (event) => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-        const valid = points.filter(hasReading).flatMap((point) => coverageOf(point).map(([, end]) => end))
+        const valid = points.filter(hasReading).flatMap((point) => intervals(point).map(([, end]) => end))
         if (valid.length === 0) return
         event.preventDefault()
         const current = hovered !== null ? selectedTime : null
@@ -1056,6 +1080,7 @@ window.__ModuleLoader__.load({
           label: t('gpu'),
           color: 'var(--dsw-alias-brand-primary)',
           get: (point) => point.gpu?.util,
+          coverage: (point) => gpuHistoryCoverage(point, 'util'),
           format: formatPercent,
         },
       ]
@@ -1074,6 +1099,7 @@ window.__ModuleLoader__.load({
           label: t('vram'),
           color: 'var(--dsw-alias-brand-primary)',
           get: vramPercent,
+          coverage: (point) => gpuHistoryCoverage(point, 'vramPercent'),
           format: formatPercent,
         },
       ]
@@ -1083,6 +1109,7 @@ window.__ModuleLoader__.load({
           label: t('temp'),
           color: 'var(--dsw-alias-label-primary)',
           get: (point) => point.gpu?.tempC,
+          coverage: (point) => gpuHistoryCoverage(point, 'tempC'),
           format: formatTemp,
         },
       ]
@@ -1282,8 +1309,10 @@ window.__ModuleLoader__.load({
       createHistoryReader,
       createHistoryTimeScale,
       formatHistoryTime,
+      gpuHistoryCoverage,
       historyNeedsDate,
       historyPointAt,
+      historySeriesPaths,
       nearestHistoryPoint,
       segmentsOf,
       vramPercent,

@@ -376,7 +376,10 @@ test('malformed optional metrics do not prevent aggregation of valid readings', 
     coverage: [[until - 3000, until - 1000]],
     cpu: { total: 20, perCore: [] },
     mem: { used: 100, total: 200 },
-    gpu: { util: null, vramUsed: null, vramTotal: null, tempC: 41, powerW: null, vramPercent: null },
+    gpu: {
+      util: null, vramUsed: null, vramTotal: null, tempC: 41, powerW: null, vramPercent: null,
+      coverage: { tempC: [[until - 3000, until - 3000]] },
+    },
     disks: [{ id: 'C:', total: 1000, free: 500 }],
   }])
   assert.equal(result.lastSampleAt, until - 1000)
@@ -448,7 +451,24 @@ test('history gives null VRAM percent when only separate readings are available'
 
   const { points } = await createStore({ now: () => until }).read()
   assert.deepEqual(points[0].gpu, {
-    util: null, vramUsed: 300, vramTotal: 1000, tempC: null, powerW: null, vramPercent: null,
+    util: null, vramUsed: 300, vramTotal: 1000, tempC: null, powerW: null, vramPercent: null, coverage: {},
+  })
+})
+
+test('a history bucket reports separate recording coverage for each optional GPU metric', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const start = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl',
+    sampleAt(start, { gpu: { util: 3, vramUsed: 200, vramTotal: 800, tempC: null } }),
+    sampleAt(start + 3000, { gpu: { util: 4, tempC: 41 } }),
+    sampleAt(start + 30_000),
+  )
+  const store = createStore({ now: () => start + 60_000, maxPoints: 1, rangeMs: { '1h': 60_000 } })
+  const { points } = await store.read()
+  assert.deepEqual(points[0].gpu.coverage, {
+    util: [[start, start + 3000]],
+    vramPercent: [[start, start]],
+    tempC: [[start + 3000, start + 3000]],
   })
 })
 

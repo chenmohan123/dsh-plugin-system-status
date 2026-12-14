@@ -170,6 +170,40 @@ test('an outage inside a single history bucket remains a gap', () => {
   assert.equal(historyPointAt(points, 62_000, () => true), spanning)
 })
 
+test('GPU history does not mark periods where only CPU and memory were sampled', () => {
+  const { gpuHistoryCoverage, historyPointAt, segmentsOf, vramPercent } = loadClientModule()
+  const point = {
+    ...at(120_000, 40, 60_000),
+    coverage: [[60_000, 63_000], [117_000, 120_000]],
+    gpu: { vramPercent: 25, coverage: { vramPercent: [[60_000, 63_000]] } },
+  }
+  const intervals = (sample) => gpuHistoryCoverage(sample, 'vramPercent')
+  const hasReading = (sample) => Number.isFinite(vramPercent(sample))
+  assert.equal(historyPointAt([point], 120_000, hasReading, intervals), null)
+  assert.equal(historyPointAt([point], 62_000, hasReading, intervals), point)
+  const runs = segmentsOf([point], vramPercent, 60_000, intervals)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0][0].end, 63_000)
+})
+
+test('a heavily fragmented history series draws a bounded number of visible markers', () => {
+  const { historySeriesPaths, createHistoryTimeScale } = loadClientModule()
+  const bucketMs = 2_016_000
+  const buckets = Array.from({ length: 300 }, (_, index) => {
+    const start = index * bucketMs
+    const coverage = Array.from({ length: 168 }, (_, offset) => {
+      const t = start + offset * 12_000
+      return [t, t]
+    })
+    return { ...at(coverage.at(-1)[1], 25, start), coverage }
+  })
+  const time = createHistoryTimeScale(0, 604_800_000)
+  const { lines, marks } = historySeriesPaths(buckets, (point) => point.cpu.total, bucketMs, time.toX, (value) => 100 - value)
+  assert.equal(lines, '', 'isolated points must not be connected')
+  const markers = marks.match(/M/g)?.length ?? 0
+  assert.ok(markers > 0 && markers <= 640, `expected at most one marker per plot column, found ${markers}`)
+})
+
 test('long history labels distinguish dates with the same local clock time', () => {
   const { formatHistoryTime } = loadClientModule()
   const t = new Date(2026, 11, 13, 12, 34, 56).getTime()

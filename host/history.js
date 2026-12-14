@@ -87,6 +87,7 @@ const GPU_ROUND = {
   powerW: round1,
 }
 const GPU_FIELDS = Object.keys(GPU_ROUND)
+const GPU_CHART_FIELDS = ['util', 'tempC', 'vramPercent']
 
 function validGpuField(field, value) {
   return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER &&
@@ -101,6 +102,17 @@ function addReading(fields, field, value) {
 }
 
 function addCoverage(segments, t) {
+  const tail = segments.at(-1)
+  if (tail === undefined || t >= tail[0]) {
+    if (tail !== undefined && t - tail[1] <= COVERAGE_GAP_MS) {
+      tail[1] = Math.max(tail[1], t)
+    } else {
+      if (segments.length === MAX_COVERAGE_SEGMENTS) return null
+      segments.push([t, t])
+    }
+    return segments
+  }
+
   let start = segments.length
   while (start > 0 && t - segments[start - 1][1] <= COVERAGE_GAP_MS) start -= 1
 
@@ -119,6 +131,16 @@ function addCoverage(segments, t) {
   return segments
 }
 
+function recordMetricCoverage(metrics, name, t) {
+  let metric = metrics[name]
+  if (metric === undefined) {
+    metric = { segments: [], last: t }
+    metrics[name] = metric
+  }
+  if (metric.segments !== null) metric.segments = addCoverage(metric.segments, t)
+  metric.last = Math.max(metric.last, t)
+}
+
 function createBuckets({ includeHistory = false } = {}) {
   const buckets = new Map()
 
@@ -134,6 +156,7 @@ function createBuckets({ includeHistory = false } = {}) {
         memUsed: 0,
         memTotal: 0,
         gpu: {},
+        gpuCoverage: includeHistory ? {} : null,
         disks: new Map(),
       }
       buckets.set(key, bucket)
@@ -148,12 +171,17 @@ function createBuckets({ includeHistory = false } = {}) {
     if (sample.gpu) {
       for (const field of GPU_FIELDS) {
         const value = sample.gpu[field]
-        if (validGpuField(field, value)) addReading(bucket.gpu, field, value)
+        if (!validGpuField(field, value)) continue
+        addReading(bucket.gpu, field, value)
+        if (bucket.gpuCoverage !== null && GPU_CHART_FIELDS.includes(field)) {
+          recordMetricCoverage(bucket.gpuCoverage, field, sample.t)
+        }
       }
       const { vramUsed, vramTotal } = sample.gpu
       if (includeHistory && validGpuField('vramUsed', vramUsed) &&
         validGpuField('vramTotal', vramTotal) && vramUsed <= vramTotal) {
         addReading(bucket.gpu, 'vramPercent', vramUsed / vramTotal * 100)
+        recordMetricCoverage(bucket.gpuCoverage, 'vramPercent', sample.t)
       }
     }
     if (Array.isArray(sample.disks)) {
@@ -185,6 +213,11 @@ function createBuckets({ includeHistory = false } = {}) {
         if (hasGpu && includeHistory) {
           const reading = bucket.gpu.vramPercent
           gpu.vramPercent = reading === undefined ? null : round1(reading.sum / reading.count)
+          gpu.coverage = {}
+          for (const field of GPU_CHART_FIELDS) {
+            const metric = bucket.gpuCoverage[field]
+            if (metric) gpu.coverage[field] = metric.segments ?? [[metric.last, metric.last]]
+          }
         }
         return {
           t: bucket.lastSampleAt,

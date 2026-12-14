@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import os from 'node:os'
+import { createGpuSource } from '../host/gpu.js'
 import { cpuPercent, createSampler, listFixedVolumes } from '../host/sampler.js'
 
 const cpus = (user, idle) => [{ times: { user, nice: 0, sys: 0, idle, irq: 0, iowait: 0 } }]
@@ -115,12 +117,25 @@ test('a sampler without a GPU still produces samples', async () => {
   assert.deepEqual(sample.disks, [])
 })
 
-test('a cached GPU reading cannot survive a backwards clock step', async () => {
-  const reading = { util: 20, at: 100_000 }
-  let time = 100_001
-  const sampler = createSampler({ now: () => time, gpu: { read: () => reading } })
+test('the sampler ages real GPU source readings independently of wall-clock jumps', async (t) => {
+  const child = new EventEmitter()
+  child.stdout = new EventEmitter()
+  child.stdout.setEncoding = () => {}
+  child.kill = () => {}
+  let elapsed = 100
+  const gpu = createGpuSource({ spawnImpl: () => child, monotonicNow: () => elapsed })
+  t.after(() => gpu.stop())
+  child.stdout.emit('data', '0, 200, 1000, 20, 41, 11\n')
+  const parsedAt = gpu.read().at
+  let time = parsedAt + 1
+  const sampler = createSampler({ now: () => time, gpu })
   assert.equal((await sampler.tick()).gpu.util, 20)
-  time = 95_000
+  time = parsedAt - 20_000
+  elapsed = 110
+  assert.equal((await sampler.tick()).gpu.util, 20)
+  time = parsedAt + 20_000
+  assert.equal((await sampler.tick()).gpu.util, 20)
+  elapsed = 8200
   assert.equal((await sampler.tick()).gpu, null)
 })
 
