@@ -18,26 +18,46 @@ export const inject = ['webServer']
  * releases the timer, the nvidia-smi child, the routes, and every open stream.
  * @param {import('@deepseek-ai/cordis').Context} ctx plugin context
  */
-export function apply(ctx) {
-  const gpu = createGpuSource({ intervalMs: SAMPLE_INTERVAL_MS })
-  const sampler = createSampler({ gpu, intervalMs: SAMPLE_INTERVAL_MS })
-  const historyDir = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'system-status')
-  const history = createHistoryStore({
-    dir: historyDir,
-    retentionDays: HISTORY_RETENTION_DAYS,
-    flushMs: HISTORY_FLUSH_MS,
-  })
-
-  ctx.effect(() => {
-    const releaseRoutes = registerRoutes(ctx.webServer, { sampler, history })
-    const unsubscribe = sampler.subscribe((sample) => history.push(sample))
-    sampler.start()
-    return () => {
-      unsubscribe()
-      releaseRoutes()
-      sampler.stop()
-      gpu.stop()
-      void history.close().catch(() => {})
+export async function apply(ctx) {
+  await ctx.effect(async () => {
+    const releases = []
+    async function dispose() {
+      const errors = []
+      for (const release of releases.splice(0).reverse()) {
+        try {
+          const pending = release()
+          if (pending) await pending
+        } catch (error) {
+          errors.push(error)
+        }
+      }
+      if (errors.length > 0) throw new AggregateError(errors, 'system status cleanup failed')
     }
-  })
+
+    try {
+      const historyDir = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'system-status')
+      const history = createHistoryStore({
+        dir: historyDir,
+        retentionDays: HISTORY_RETENTION_DAYS,
+        flushMs: HISTORY_FLUSH_MS,
+      })
+      releases.push(() => history.close())
+
+      const gpu = createGpuSource({ intervalMs: SAMPLE_INTERVAL_MS })
+      releases.push(() => gpu.stop())
+      const sampler = createSampler({ gpu, intervalMs: SAMPLE_INTERVAL_MS })
+      releases.push(registerRoutes(ctx.webServer, { sampler, history }))
+      releases.push(sampler.subscribe((sample) => history.push(sample)))
+      releases.push(() => sampler.stop())
+      sampler.start()
+    } catch (error) {
+      try {
+        await dispose()
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'system status startup failed')
+      }
+      throw error
+    }
+    return dispose
+  }, 'system status')
 }
