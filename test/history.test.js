@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import fs from 'node:fs'
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { aggregate, createHistoryStore, downsample, parseLines } from '../host/history.js'
@@ -16,6 +18,15 @@ const sampleAt = (t, overrides = {}) => ({
 
 const DAY_MS = 86_400_000
 const HOUR_MS = 3_600_000
+
+function setTimeZone(t, zone) {
+  const previous = process.env.TZ
+  process.env.TZ = zone
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  })
+}
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-status-'))
@@ -158,7 +169,7 @@ test('gpu fields are averaged only over the samples that carry them', () => {
 test('prune preserves the local day that still overlaps the seven-day window', async (t) => {
   const { dir, createStore, write } = await fixture(t)
   const cutoff = new Date(2026, 1, 1, 12).getTime()
-  await write('2026-01-31.jsonl', sampleAt(cutoff - DAY_MS))
+  await write('2026-01-29.jsonl', sampleAt(cutoff - 3 * DAY_MS))
   await write('2026-02-01.jsonl', sampleAt(cutoff - 1), sampleAt(cutoff))
 
   const store = createStore({ now: () => cutoff + 7 * DAY_MS })
@@ -179,8 +190,8 @@ test('prune leaves files whose names do not describe a valid calendar day', asyn
 
 test('an idle store prunes again when a local day has fully expired', async (t) => {
   const { dir, createStore, write } = await fixture(t)
-  const dayEnd = new Date(2026, 1, 2).getTime()
-  let clock = new Date(2026, 1, 1).getTime() + 7 * DAY_MS - 1
+  const dayEnd = Date.UTC(2026, 1, 2, 12, 2)
+  let clock = dayEnd + 7 * DAY_MS - 1
   t.mock.timers.enable({ apis: ['setInterval'] })
   await write('2026-02-01.jsonl', sampleAt(dayEnd - 1))
   const store = createStore({ now: () => clock, flushMs: 5000 })
@@ -208,6 +219,20 @@ test('a flush writes each sample to its local date across midnight', async (t) =
   assert.equal(await readFile(join(dir, '2026-02-02.jsonl'), 'utf8'), `${JSON.stringify(after)}\n`)
 })
 
+test('a flush after an unterminated row preserves the next valid sample', async (t) => {
+  const { dir, createStore } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  const store = createStore({ now: () => until })
+  store.push(sampleAt(until - 30_000))
+  await store.flush()
+  await appendFile(join(dir, '2026-02-01.jsonl'), '{"t":')
+  store.push(sampleAt(until))
+  await store.flush()
+
+  const { points } = await store.read()
+  assert.deepEqual(points.map((point) => point.t), [until - 30_000, until])
+})
+
 test('read uses the true timestamp of a row in a legacy next-day file', async (t) => {
   const { createStore, write } = await fixture(t)
   const until = new Date(2026, 1, 1, 23, 59).getTime()
@@ -223,12 +248,7 @@ test('read uses the true timestamp of a row in a legacy next-day file', async (t
 })
 
 test('read includes late samples on a 25-hour local day', async (t) => {
-  const previous = process.env.TZ
-  process.env.TZ = 'America/New_York'
-  t.after(() => {
-    if (previous === undefined) delete process.env.TZ
-    else process.env.TZ = previous
-  })
+  setTimeZone(t, 'America/New_York')
   const { createStore, write } = await fixture(t)
   const late = Date.parse('2026-11-02T04:55:00Z') // Nov 1, 23:55 EST
   const until = Date.parse('2026-11-02T05:50:00Z') // Nov 2, 00:50 EST
@@ -236,6 +256,97 @@ test('read includes late samples on a 25-hour local day', async (t) => {
 
   const result = await createStore({ now: () => until }).read()
   assert.deepEqual(result.points.map((point) => point.t), [late])
+})
+
+test('a recent Los Angeles sample remains readable and retained after switching to Shanghai', async (t) => {
+  setTimeZone(t, 'America/Los_Angeles')
+  const { dir, createStore } = await fixture(t)
+  const recorded = Date.parse('2026-12-07T02:00:00Z')
+  let clock = recorded
+  const store = createStore({ now: () => clock })
+  store.push(sampleAt(recorded))
+  await store.flush()
+  assert.deepEqual(await readdir(dir), ['2026-12-06.jsonl'])
+
+  process.env.TZ = 'Asia/Shanghai'
+  clock = Date.parse('2026-12-13T17:00:00Z')
+  const result = await store.read('7d')
+  await store.prune()
+  assert.deepEqual({ latest: result.lastSampleAt, files: await readdir(dir) }, {
+    latest: recorded,
+    files: ['2026-12-06.jsonl'],
+  })
+})
+
+test('read sees a legacy next-day file across the global time zone offsets', async (t) => {
+  setTimeZone(t, 'Etc/GMT+12')
+  const { createStore, write } = await fixture(t)
+  const recorded = Date.parse('2026-02-01T09:59:57Z') // Feb 1, 23:59:57 in UTC+14
+  await write('2026-02-02.jsonl', sampleAt(recorded))
+
+  const result = await createStore({ now: () => recorded + 1000 }).read()
+  assert.equal(result.lastSampleAt, recorded)
+})
+
+test('a legacy previous-day file can contain a sample just after midnight', async (t) => {
+  setTimeZone(t, 'UTC')
+  const { dir, createStore, write } = await fixture(t)
+  const recorded = Date.parse('2026-02-02T12:00:03Z') // Feb 2, 00:00:03 in UTC-12
+  await write('2026-02-01.jsonl', sampleAt(recorded))
+  const store = createStore({ now: () => recorded + 7 * DAY_MS })
+  await store.prune()
+
+  const result = await store.read('7d')
+  assert.deepEqual(await readdir(dir), ['2026-02-01.jsonl'])
+  assert.equal(result.lastSampleAt, recorded)
+})
+
+test('retention checks real rows when an old writer badly misdated a file', async (t) => {
+  setTimeZone(t, 'UTC')
+  const { dir, createStore, write } = await fixture(t)
+  const recorded = Date.parse('2026-02-02T12:10:00Z')
+  await write('2026-02-01.jsonl', sampleAt(recorded), sampleAt(recorded - DAY_MS))
+  let clock = recorded + 7 * DAY_MS - 1000
+  const store = createStore({ now: () => clock })
+  await store.prune()
+  assert.deepEqual(await readdir(dir), ['2026-02-01.jsonl'])
+  assert.equal((await store.read('7d')).lastSampleAt, recorded)
+
+  clock += 2000
+  await store.prune()
+  assert.deepEqual(await readdir(dir), [])
+})
+
+test('retention keeps a file if another writer appends during the expiry scan', async (t) => {
+  setTimeZone(t, 'UTC')
+  const { dir, createStore, write } = await fixture(t)
+  const name = '2026-02-01.jsonl'
+  const path = join(dir, name)
+  const now = Date.parse('2026-02-10T12:00:00Z')
+  const recent = sampleAt(now - 3000)
+  await write(name, sampleAt(now - 9 * DAY_MS))
+  const createReadStream = fs.createReadStream
+  let appended = false
+  const mocked = t.mock.method(fs, 'createReadStream', (file, options) => {
+    const stream = createReadStream(file, options)
+    if (file === path && !appended) {
+      stream.once('end', () => {
+        fs.appendFileSync(path, `\n${JSON.stringify(recent)}\n`)
+        appended = true
+      })
+    }
+    return stream
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    mocked.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const store = createStore({ now: () => now })
+  await store.prune()
+  assert.equal(appended, true)
+  assert.equal((await store.read('7d')).lastSampleAt, recent.t)
 })
 
 test('malformed optional metrics do not prevent aggregation of valid readings', async (t) => {
@@ -249,6 +360,8 @@ test('malformed optional metrics do not prevent aggregation of valid readings', 
       disks: [
         null,
         { id: 'D:', total: 'wrong', free: 100 },
+        { id: 'E:', total: 1e308, free: 0 },
+        { id: 'F:', total: 100, free: 200 },
         { id: 'not-a-drive', total: 1000, free: 500 },
         { id: 'C:', total: 1000, free: 500 },
       ],
@@ -260,9 +373,10 @@ test('malformed optional metrics do not prevent aggregation of valid readings', 
     t: until - 1000,
     firstSampleAt: until - 3000,
     lastSampleAt: until - 1000,
+    coverage: [[until - 3000, until - 1000]],
     cpu: { total: 20, perCore: [] },
     mem: { used: 100, total: 200 },
-    gpu: { util: null, vramUsed: null, vramTotal: null, tempC: 41, powerW: null },
+    gpu: { util: null, vramUsed: null, vramTotal: null, tempC: 41, powerW: null, vramPercent: null },
     disks: [{ id: 'C:', total: 1000, free: 500 }],
   }])
   assert.equal(result.lastSampleAt, until - 1000)
@@ -283,6 +397,59 @@ test('malformed required metrics do not contribute to history coverage', async (
   assert.equal(result.points[0].mem.used, 100)
   assert.equal(result.points[0].firstSampleAt, until - 4000)
   assert.equal(result.lastSampleAt, until - 4000)
+})
+
+test('impossible finite required readings are skipped before aggregating history', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl',
+    sampleAt(until - 6000),
+    sampleAt(until - 5000, { cpu: { total: 1e308 } }),
+    sampleAt(until - 4000, { cpu: { total: -1 } }),
+    sampleAt(until - 3000, { mem: { used: 200, total: 100 } }),
+    sampleAt(until - 2000, { mem: { used: 0, total: 0 } }),
+    sampleAt(until - 1000, { mem: { used: 0, total: 1e308 } }),
+  )
+
+  const { points, lastSampleAt } = await createStore({ now: () => until }).read()
+  assert.equal(points.length, 1)
+  assert.equal(points[0].cpu.total, 10)
+  assert.deepEqual(points[0].mem, { used: 100, total: 200 })
+  assert.equal(lastSampleAt, until - 6000)
+})
+
+test('history averages percentages of paired VRAM readings in each bucket', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl',
+    sampleAt(until - 6000, { gpu: { vramUsed: 0, vramTotal: 10 } }),
+    sampleAt(until - 5000, { gpu: { vramUsed: 900, vramTotal: 1000 } }),
+    sampleAt(until - 4000, { gpu: { vramUsed: 300 } }),
+    sampleAt(until - 3000, { gpu: { vramTotal: 2000 } }),
+    sampleAt(until - 2000, { gpu: { vramUsed: 300, vramTotal: 100 } }),
+    sampleAt(until - 1000, { gpu: { util: 101, powerW: 1e308, vramUsed: 1e308, vramTotal: 1e308 } }),
+  )
+
+  const { points } = await createStore({ now: () => until }).read()
+  assert.equal(points[0].gpu.vramPercent, 45)
+  assert.equal(points[0].gpu.util, null)
+  assert.equal(points[0].gpu.powerW, null)
+  assert.equal(points[0].gpu.vramUsed, 375)
+  assert.equal(points[0].gpu.vramTotal, 778)
+})
+
+test('history gives null VRAM percent when only separate readings are available', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  await write('2026-02-01.jsonl',
+    sampleAt(until - 6000, { gpu: { vramUsed: 300 } }),
+    sampleAt(until - 3000, { gpu: { vramTotal: 1000 } }),
+  )
+
+  const { points } = await createStore({ now: () => until }).read()
+  assert.deepEqual(points[0].gpu, {
+    util: null, vramUsed: 300, vramTotal: 1000, tempC: null, powerW: null, vramPercent: null,
+  })
 })
 
 test('read keeps dense bucket coverage inside inclusive window endpoints', async (t) => {
@@ -320,6 +487,29 @@ test('the inclusive end joins the final bucket when minimum bucket width applies
   ])
 })
 
+test('a long bucket retains separate recording periods even for out-of-order rows', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const from = new Date(2026, 1, 1, 12).getTime()
+  const samples = [60, 18, 0, 66, 63, 9].map((seconds) => sampleAt(from + seconds * 1000))
+  await write('2026-02-01.jsonl', ...samples)
+  const store = createStore({ now: () => from + 120_000, maxPoints: 1, rangeMs: { '1h': 120_000 } })
+  const { points } = await store.read()
+  assert.equal(points.length, 1)
+  assert.deepEqual(points[0].coverage, [[from, from + 18_000], [from + 60_000, from + 66_000]])
+})
+
+test('coverage stays bounded when one bucket contains hundreds of isolated samples', async (t) => {
+  const { createStore, write } = await fixture(t)
+  const from = new Date(2026, 1, 1, 12).getTime()
+  const samples = Array.from({ length: 400 }, (_, index) => sampleAt(from + index * 10_000))
+  await write('2026-02-01.jsonl', ...samples)
+
+  const store = createStore({ now: () => from + 400 * 10_000, maxPoints: 1, rangeMs: { '1h': 400 * 10_000 } })
+  const { points } = await store.read()
+  assert.deepEqual(points[0].coverage, [[samples.at(-1).t, samples.at(-1).t]])
+  assert.equal(points[0].firstSampleAt, from)
+})
+
 test('read recovers after an oversized malformed line and accepts a final row without a newline', async (t) => {
   const { dir, createStore } = await fixture(t)
   const until = new Date(2026, 1, 1, 12).getTime()
@@ -341,6 +531,27 @@ test('read reports an unreadable candidate file while returning other history', 
   assert.equal(result.reason, 'unreadable')
   assert.equal(result.disabled, false)
   assert.equal(result.points.length, 1)
+})
+
+test('a candidate deleted after enumeration is reported as unreadable', async (t) => {
+  const { dir, createStore, write } = await fixture(t)
+  const until = new Date(2026, 1, 1, 12).getTime()
+  const path = join(dir, '2026-02-01.jsonl')
+  await write('2026-02-01.jsonl', sampleAt(until - 1000))
+  const createReadStream = fs.createReadStream
+  const mocked = t.mock.method(fs, 'createReadStream', (file, options) => {
+    if (file === path) fs.unlinkSync(path)
+    return createReadStream(file, options)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    mocked.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const { points, reason } = await createStore({ now: () => until }).read()
+  assert.deepEqual(points, [])
+  assert.equal(reason, 'unreadable')
 })
 
 test('read ignores far-future date files when reporting an empty window', async (t) => {

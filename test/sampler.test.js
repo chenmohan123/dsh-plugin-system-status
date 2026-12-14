@@ -115,6 +115,15 @@ test('a sampler without a GPU still produces samples', async () => {
   assert.deepEqual(sample.disks, [])
 })
 
+test('a cached GPU reading cannot survive a backwards clock step', async () => {
+  const reading = { util: 20, at: 100_000 }
+  let time = 100_001
+  const sampler = createSampler({ now: () => time, gpu: { read: () => reading } })
+  assert.equal((await sampler.tick()).gpu.util, 20)
+  time = 95_000
+  assert.equal((await sampler.tick()).gpu, null)
+})
+
 test('the cache starts and refreshes before the first published sample', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
   let volumeCalls = 0

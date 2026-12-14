@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 
 /** Fields requested from nvidia-smi, in the order the CSV line reports them. */
 const GPU_FIELDS = [
@@ -53,16 +54,18 @@ export function parseGpuLine(line) {
 /**
  * A persistent nvidia-smi sampler. It caches the newest reading from the
  * lowest index seen by its current `--loop-ms` child.
- * @param {{command?: string, intervalMs?: number, retryMs?: number}} [options]
- * @returns {{read: () => object | null, stop: () => void}}
+ * @param {{command?: string, intervalMs?: number, retryMs?: number, spawnImpl?: typeof spawn, monotonicNow?: () => number}} [options]
+ * @returns {{read: (maxAgeMs?: number) => object | null, stop: () => void}}
  */
 export function createGpuSource({
   command = 'nvidia-smi',
   intervalMs = 1000,
   retryMs = 60000,
   spawnImpl = spawn,
+  monotonicNow = () => performance.now(),
 } = {}) {
   let latest = null
+  let latestElapsed = 0
   let child = null
   let retryTimer = null
   let stopped = false
@@ -125,6 +128,7 @@ export function createGpuSource({
           // Keep the lowest device index seen for this child, independent of row order.
           selectedIndex = row.index
           latest = row.sample === null ? null : { ...row.sample, at: Date.now() }
+          latestElapsed = monotonicNow()
         }
         pending = ''
         from = newline + 1
@@ -135,7 +139,10 @@ export function createGpuSource({
   spawnChild()
 
   return {
-    read: () => (latest === null ? null : { ...latest }),
+    read(maxAgeMs = Infinity) {
+      if (latest === null || monotonicNow() - latestElapsed > maxAgeMs) return null
+      return { ...latest }
+    },
     stop() {
       stopped = true
       if (retryTimer !== null) {

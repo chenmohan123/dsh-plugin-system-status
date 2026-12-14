@@ -129,6 +129,18 @@ test('a selected GPU with no current measurements clears the last reading', (t) 
   assert.equal(source.read(), null)
 })
 
+test('a silent GPU reading expires by elapsed time', (t) => {
+  const child = fakeChild()
+  let elapsed = 100
+  const source = createGpuSource({ spawnImpl: () => child, monotonicNow: () => elapsed })
+  t.after(() => source.stop())
+  child.stdout.emit('data', '0, 200, 1000, 9, 41, 11\n')
+  elapsed = 8000
+  assert.equal(source.read(8000).util, 9)
+  elapsed = 8200
+  assert.equal(source.read(8000), null)
+})
+
 test('the retry clears stale data and isolates stdout between GPU children', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const [old, current] = [fakeChild(), fakeChild()]

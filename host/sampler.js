@@ -94,7 +94,7 @@ export async function listFixedVolumes({
 /**
  * Build status samples from CPU and memory counters, the latest GPU reading,
  * and an independently refreshed disk cache. `start()` owns the cache lifetime.
- * @param {{gpu?: {read: () => object | null} | null, now?: () => number, intervalMs?: number, volumes?: (options: {signal: AbortSignal}) => Promise<Array<object>>, volumeRefreshMs?: number, gpuStaleMs?: number}} [options]
+ * @param {{gpu?: {read: (maxAgeMs?: number) => object | null} | null, now?: () => number, intervalMs?: number, volumes?: (options: {signal: AbortSignal}) => Promise<Array<object>>, volumeRefreshMs?: number, gpuStaleMs?: number}} [options]
  */
 export function createSampler({
   gpu = null,
@@ -135,16 +135,13 @@ export function createSampler({
     prevCpus = nextCpus
     const t = now()
     const memTotal = os.totalmem()
-    const gpuSample = gpu === null ? null : gpu.read()
-    // A cached GPU reading older than the staleness window is not live data:
-    // a crashed nvidia-smi loop must not freeze the bar at a friendly number.
-    const gpuIsStale =
-      gpuSample !== null && Number.isFinite(gpuSample.at) && t - gpuSample.at > gpuStaleMs
+    const gpuSample = gpu === null ? null : gpu.read(gpuStaleMs)
+    const gpuAge = Number.isFinite(gpuSample?.at) ? t - gpuSample.at : 0
     return {
       t,
       cpu,
       mem: { used: memTotal - os.freemem(), total: memTotal },
-      gpu: gpuIsStale ? null : gpuSample,
+      gpu: gpuAge < 0 || gpuAge > gpuStaleMs ? null : gpuSample,
       disks: active?.disks ?? [],
     }
   }

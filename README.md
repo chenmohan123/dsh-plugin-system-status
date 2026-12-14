@@ -43,7 +43,7 @@ A DSH plugin that shows live readings for the machine running the DSH Host. Open
 | GPU 利用率、显存、温度和功耗 | 常驻一个 `nvidia-smi --loop-ms=3000` 子进程，选用其输出中索引最低的 GPU |
 
 - **采样**每 3 秒一次。Host 通过同源 `/dsh-system-status/stream` 推送实时读数。历史查询由 `/dsh-system-status/history?range=1h|6h|24h|7d` 提供。
-- **持久化**按样本本地日期追加到 `%DSH_HOME%/system-status/YYYY-MM-DD.jsonl`，默认目录为 `~/.dsh/system-status/`。查询覆盖最近 7×24 小时，整日超出留存范围后清理文件。查询逐行校验和聚合，最多返回 300 个点。旧版历史文件会继续被读取。
+- **持久化**按样本本地日期追加到 `%DSH_HOME%/system-status/YYYY-MM-DD.jsonl`，默认目录为 `~/.dsh/system-status/`。查询覆盖最近 7×24 小时，逐行校验和聚合，最多返回 300 个时间桶。图表标明桶平均值，并记录桶内的断档。为避免切换时区后误删，清理会等整份日期文件确定超出留存范围。旧版历史无需迁移。
 - **访问控制**沿用 DSH 的路由认证，仅允许已验证的所有者读取。插件通过 DSH 现有监听器提供指标，监听地址取决于 DSH 的部署配置。接口包含指标、时间戳和磁盘标识。
 - **运行时**使用 Node 内置模块和宿主提供的 React。图表为 SVG。
 

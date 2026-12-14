@@ -106,6 +106,17 @@ test('history uses the last actual sample and reads legacy timestamps', async ()
   reader.dispose()
 })
 
+test('a legacy response does not present the last bucket start as an exact sample time', async () => {
+  const { reader, calls } = setupReader()
+  const request = reader.refresh()
+  await Promise.resolve()
+  calls[0].resolve(reply({ ...payload(), points: [{ t: 8000, cpu: { total: 30 } }], lastSampleAt: undefined }))
+  await request
+  const { lastSampleAt, lastBucketAt } = reader.getSnapshot().payload
+  assert.equal(lastSampleAt, null)
+  assert.equal(lastBucketAt, 8000)
+})
+
 test('chart picking inverts the SVG time scale including the plot padding', () => {
   const { createHistoryTimeScale } = loadClientModule()
   const time = createHistoryTimeScale(0, 604_800_000)
@@ -127,6 +138,38 @@ test('an uncovered history interval breaks the line and keeps the tooltip empty'
   assert.equal(nearestHistoryPoint(points, 55_000, () => true, 60_000), 0)
 })
 
+test('a visible seven-day marker can be picked a few screen pixels away', () => {
+  const { createHistoryTimeScale, nearestHistoryPoint } = loadClientModule()
+  const time = createHistoryTimeScale(0, 604_800_000)
+  const points = [at(302_400_000)]
+  const screenWidth = 300
+  const hitTolerance = time.millisecondsForPixels(6, screenWidth)
+  const timestampAtPixel = (pixel) => time.timestampAt(pixel * 640 / screenWidth)
+  assert.equal(nearestHistoryPoint(points, timestampAtPixel(154), () => true, 2_016_000, hitTolerance), 0)
+  assert.equal(nearestHistoryPoint(points, timestampAtPixel(180), () => true, 2_016_000, hitTolerance), null)
+})
+
+test('a selected time stays in its bucket when leading buckets slide out on refresh', () => {
+  const { historyPointAt } = loadClientModule()
+  const selected = 55_000
+  const refreshed = [at(62_000, 30, 54_000), at(86_000, 35, 74_000)]
+  assert.equal(historyPointAt(refreshed, selected, () => true), refreshed[0])
+  assert.equal(historyPointAt(refreshed.slice(1), selected, () => true), null)
+})
+
+test('an outage inside a single history bucket remains a gap', () => {
+  const { historyPointAt, nearestHistoryPoint, segmentsOf } = loadClientModule()
+  const spanning = {
+    ...at(120_000, 40, 60_000),
+    coverage: [[60_000, 63_000], [117_000, 120_000]],
+  }
+  const points = [at(55_000), spanning]
+  assert.equal(segmentsOf(points, (point) => point.cpu.total, 60_000).length, 2)
+  assert.equal(historyPointAt(points, 90_000, () => true), null)
+  assert.equal(nearestHistoryPoint(points, 90_000, () => true, 60_000, 1000), null)
+  assert.equal(historyPointAt(points, 62_000, () => true), spanning)
+})
+
 test('long history labels distinguish dates with the same local clock time', () => {
   const { formatHistoryTime } = loadClientModule()
   const t = new Date(2026, 11, 13, 12, 34, 56).getTime()
@@ -135,9 +178,25 @@ test('long history labels distinguish dates with the same local clock time', () 
   assert.equal(formatHistoryTime(t, '7d', true), '12-13 12:34:56')
 })
 
+test('a short history window crossing local midnight also displays the dates', () => {
+  const { historyNeedsDate, formatHistoryTime } = loadClientModule()
+  const start = new Date(2026, 11, 13, 23, 30).getTime()
+  const end = new Date(2026, 11, 14, 0, 30).getTime()
+  const includeDate = historyNeedsDate('1h', start, end)
+  assert.equal(includeDate, true)
+  assert.equal(formatHistoryTime(start, '1h', false, includeDate), '12-13 23:30')
+  assert.equal(formatHistoryTime(end, '1h', false, includeDate), '12-14 00:30')
+})
+
 test('unknown VRAM usage is a gap while a measured zero remains a reading', () => {
   const { vramPercent } = loadClientModule()
   assert.ok(Number.isNaN(vramPercent({ gpu: { vramUsed: null, vramTotal: 1000 } })))
   assert.equal(vramPercent({ gpu: { vramUsed: 0, vramTotal: 1000 } }), 0)
   assert.equal(vramPercent({ gpu: { vramUsed: 250, vramTotal: 1000 } }), 25)
+})
+
+test('a modern VRAM bucket uses only same-sample pairs for its percentage', () => {
+  const { vramPercent } = loadClientModule()
+  assert.ok(Number.isNaN(vramPercent({ gpu: { vramUsed: 250, vramTotal: 1000, vramPercent: null } })))
+  assert.equal(vramPercent({ gpu: { vramUsed: 250, vramTotal: 1000, vramPercent: 15 } }), 15)
 })

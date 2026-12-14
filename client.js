@@ -50,6 +50,8 @@ window.__ModuleLoader__.load({
         window: '窗口',
         covered: '数据覆盖',
         lastSample: '最后采样',
+        lastBucket: '最后一个时间桶',
+        bucketAverage: '桶平均',
         cpuTitle: 'CPU 使用率',
         gpuTitle: 'GPU 使用率',
         memory: '内存使用率',
@@ -98,6 +100,8 @@ window.__ModuleLoader__.load({
         window: 'Window',
         covered: 'Covered',
         lastSample: 'Last sample',
+        lastBucket: 'Last time bucket',
+        bucketAverage: 'Bucket average',
         cpuTitle: 'CPU utilization',
         gpuTitle: 'GPU utilization',
         memory: 'Memory in use',
@@ -240,10 +244,13 @@ window.__ModuleLoader__.load({
 .dss-chart{display:block;width:100%;height:auto}
 .dss-chart:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 .dss-chart__grid{stroke:var(--dsw-alias-border-l2);stroke-width:0.5}
-.dss-chart__axis{fill:var(--dsw-alias-label-secondary);font-size:10px}
 .dss-chart__hoverline{stroke:var(--dsw-alias-label-secondary);stroke-width:0.5;opacity:.7}
 .dss-chart__axisrow{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--dsw-alias-label-secondary);margin-top:2px}
-.dss-chart__hoverinfo{color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dss-chart__ylabels{position:relative;width:3em;flex:none;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1;font-variant-numeric:tabular-nums}
+.dss-chart__ylabels span{position:absolute;right:0;transform:translateY(-50%);white-space:nowrap}
+.dss-chart__plot{display:flex;align-items:stretch;gap:6px}
+.dss-chart__plot .dss-chart{flex:1;min-width:0}
+.dss-chart__hoverinfo{min-height:1.6em;margin-top:4px;color:var(--dsw-alias-label-primary);font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .dss-empty{padding:18px 0;text-align:center;color:var(--dsw-alias-label-secondary)}
 .dss-error{color:var(--dsw-alias-state-error-primary)}
 .dss-retry{margin-left:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-radius:8px;padding:2px 10px;font:inherit;font-size:11px;cursor:pointer}
@@ -530,12 +537,21 @@ window.__ModuleLoader__.load({
     const percentage = (used, total) => Number.isFinite(used) && Number.isFinite(total) && total > 0
       ? (used / total) * 100
       : NaN
-    const vramPercent = (point) => percentage(point?.gpu?.vramUsed, point?.gpu?.vramTotal)
+    function vramPercent(point) {
+      const gpu = point?.gpu
+      if (!gpu) return NaN
+      const value = Object.hasOwn(gpu, 'vramPercent') ? gpu.vramPercent : percentage(gpu.vramUsed, gpu.vramTotal)
+      return Number.isFinite(value) && value >= 0 && value <= 100 ? value : NaN
+    }
 
-    function formatHistoryTime(t, range, seconds = false) {
+    function historyNeedsDate(range, from, until) {
+      return range === '24h' || range === '7d' || new Date(from).toDateString() !== new Date(until).toDateString()
+    }
+
+    function formatHistoryTime(t, range, seconds = false, withDate = range === '24h' || range === '7d') {
       if (!Number.isFinite(t)) return ''
       const clock = seconds ? formatClockSeconds(t) : formatClock(t)
-      if (range !== '24h' && range !== '7d') return clock
+      if (!withDate) return clock
       const date = new Date(t)
       return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
     }
@@ -550,17 +566,46 @@ window.__ModuleLoader__.load({
       return {
         toX: (t) => CHART_PAD_X + clamp((t - from) / span) * plotWidth,
         timestampAt: (viewX) => from + clamp((viewX - CHART_PAD_X) / plotWidth) * span,
+        millisecondsForPixels: (pixels, screenWidth) => pixels * CHART_WIDTH * span / (plotWidth * screenWidth),
       }
     }
 
-    function nearestHistoryPoint(points, target, usable, bucketMs) {
+    function coverageOf(point) {
+      const first = sampleStart(point)
+      const last = sampleEnd(point)
+      if (!Array.isArray(point.coverage)) return [[first, last]]
+      return point.coverage.filter((interval) => Array.isArray(interval) && Number.isFinite(interval[0]) &&
+        Number.isFinite(interval[1]) && interval[0] >= first && interval[1] <= last && interval[0] <= interval[1])
+    }
+
+    function nearestCoverageTime(point, target) {
+      let best = null
+      let nearest = Infinity
+      for (const [start, end] of coverageOf(point)) {
+        const time = Math.min(end, Math.max(start, target))
+        const distance = Math.abs(time - target)
+        if (distance < nearest) {
+          nearest = distance
+          best = time
+        }
+      }
+      return best
+    }
+
+    function historyPointAt(points, time, usable) {
+      if (time === null) return null
+      return points.find((point) => usable(point) && nearestCoverageTime(point, time) === time) ?? null
+    }
+
+    function nearestHistoryPoint(points, target, usable, bucketMs, hitTolerance = 0) {
       let best = null
       let nearest = Infinity
       for (const [index, point] of points.entries()) {
         if (!usable(point)) continue
-        const end = sampleEnd(point)
-        const distance = Math.max(sampleStart(point) - target, target - end, 0)
-        const tolerance = hasCoverage(point) ? 5000 : bucketMs / 2
+        const time = nearestCoverageTime(point, target)
+        if (time === null) continue
+        const distance = Math.abs(time - target)
+        const tolerance = hasCoverage(point) ? hitTolerance : Math.max(hitTolerance, bucketMs / 2)
         if (distance <= tolerance && distance < nearest) {
           best = index
           nearest = distance
@@ -590,15 +635,17 @@ window.__ModuleLoader__.load({
           previous = null
           continue
         }
-        if (previous !== null) {
-          const limit = hasCoverage(previous) && hasCoverage(point) ? 9000 : bucketMs * 1.5
-          if (sampleStart(point) - sampleEnd(previous) > limit) {
-            runs.push(current)
-            current = []
+        for (const [start, end] of coverageOf(point)) {
+          if (previous !== null) {
+            const limit = hasCoverage(previous.point) && hasCoverage(point) ? 9000 : bucketMs * 1.5
+            if (start - previous.end > limit) {
+              runs.push(current)
+              current = []
+            }
           }
+          previous = { point, end }
+          current.push(previous)
         }
-        current.push(point)
-        previous = point
       }
       if (current.length > 0) runs.push(current)
       return runs
@@ -614,12 +661,13 @@ window.__ModuleLoader__.load({
       const PAD_X = CHART_PAD_X
       const PAD_TOP = 10
       const PAD_BOTTOM = 18
-      const [hoverIndex, setHoverIndex] = React.useState(null)
+      const [selectedTime, setSelectedTime] = React.useState(null)
       const hoverTextId = React.useId()
       const { t } = translator
 
       const time = createHistoryTimeScale(from, until)
-      const x = (point) => time.toX(sampleEnd(point))
+      const labelTime = (timestamp, seconds = false) => formatHistoryTime(timestamp, range, seconds, historyNeedsDate(range, from, until))
+      const hasReading = (point) => series.some((entry) => Number.isFinite(entry.get(point)))
       const finiteValues = []
       for (const point of points) {
         for (const entry of series) {
@@ -634,22 +682,15 @@ window.__ModuleLoader__.load({
       const children = []
       for (const fraction of [0, 0.5, 1]) {
         const lineY = PAD_TOP + fraction * (HEIGHT - PAD_TOP - PAD_BOTTOM)
-        children.push(
-          h('line', {
-            key: `grid-${fraction}`,
-            className: 'dss-chart__grid',
-            x1: PAD_X,
-            x2: WIDTH - PAD_X,
-            y1: lineY,
-            y2: lineY,
-            vectorEffect: 'non-scaling-stroke',
-          }),
-          h(
-            'text',
-            { key: `gridlabel-${fraction}`, className: 'dss-chart__axis', x: PAD_X, y: lineY - 3 },
-            `${Math.round(ceiling * (1 - fraction))}${unit}`,
-          ),
-        )
+        children.push(h('line', {
+          key: `grid-${fraction}`,
+          className: 'dss-chart__grid',
+          x1: PAD_X,
+          x2: WIDTH - PAD_X,
+          y1: lineY,
+          y2: lineY,
+          vectorEffect: 'non-scaling-stroke',
+        }))
       }
 
       for (const entry of series) {
@@ -658,8 +699,8 @@ window.__ModuleLoader__.load({
             children.push(
               h('circle', {
                 key: `${entry.key}-dot-${runIndex}`,
-                cx: x(run[0]),
-                cy: y(entry.get(run[0])),
+                cx: time.toX(run[0].end),
+                cy: y(entry.get(run[0].point)),
                 r: 1.8,
                 fill: entry.color,
               }),
@@ -668,8 +709,8 @@ window.__ModuleLoader__.load({
           }
           const path = run
             .map(
-              (point, index) =>
-                `${index === 0 ? 'M' : 'L'}${x(point).toFixed(1)},${y(entry.get(point)).toFixed(1)}`,
+              ({ point, end }, index) =>
+                `${index === 0 ? 'M' : 'L'}${time.toX(end).toFixed(1)},${y(entry.get(point)).toFixed(1)}`,
             )
             .join(' ')
           children.push(
@@ -687,9 +728,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const hovered = hoverIndex === null ? null : points[hoverIndex]
-      if (hovered !== undefined && hovered !== null) {
-        const hoverX = x(hovered)
+      const hovered = historyPointAt(points, selectedTime, hasReading)
+      if (hovered !== null) {
+        const hoverX = time.toX(selectedTime)
         children.push(
           h('line', {
             key: 'hover',
@@ -710,29 +751,32 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const hasReading = (point) => series.some((entry) => Number.isFinite(entry.get(point)))
       const onMove = (event) => {
         const rect = event.currentTarget.getBoundingClientRect()
         if (rect.width <= 0 || points.length === 0) return
         const viewX = (event.clientX - rect.left) * WIDTH / rect.width
-        setHoverIndex(nearestHistoryPoint(points, time.timestampAt(viewX), hasReading, bucketMs))
+        const timestamp = time.timestampAt(viewX)
+        const hitTolerance = time.millisecondsForPixels(6, rect.width)
+        const nearest = nearestHistoryPoint(points, timestamp, hasReading, bucketMs, hitTolerance)
+        setSelectedTime(nearest === null ? null : nearestCoverageTime(points[nearest], timestamp))
       }
       const onKeyDown = (event) => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-        const valid = points.map((point, index) => hasReading(point) ? index : -1).filter((index) => index >= 0)
+        const valid = points.filter(hasReading).flatMap((point) => coverageOf(point).map(([, end]) => end))
         if (valid.length === 0) return
         event.preventDefault()
-        if (event.key === 'Home') setHoverIndex(valid[0])
-        else if (event.key === 'End') setHoverIndex(valid.at(-1))
-        else if (event.key === 'ArrowRight') setHoverIndex(valid.find((index) => index > (hoverIndex ?? -1)) ?? valid.at(-1))
-        else setHoverIndex(valid.findLast((index) => index < (hoverIndex ?? points.length)) ?? valid[0])
+        const current = hovered !== null ? selectedTime : null
+        if (event.key === 'Home') setSelectedTime(valid[0])
+        else if (event.key === 'End') setSelectedTime(valid.at(-1))
+        else if (event.key === 'ArrowRight') setSelectedTime(valid.find((time) => time > (current ?? -Infinity)) ?? valid.at(-1))
+        else setSelectedTime(valid.findLast((time) => time < (current ?? Infinity)) ?? valid[0])
       }
 
       const hoverText =
-        hovered === null || hovered === undefined
+        hovered === null
           ? t('hoverHint')
           : [
-              formatHistoryTime(sampleEnd(hovered), range, true),
+              `${t('bucketAverage')} · ${labelTime(sampleStart(hovered), true)}–${labelTime(sampleEnd(hovered), true)}`,
               ...series
                 .filter((entry) => Number.isFinite(entry.get(hovered)))
                 .map((entry) => `${entry.label} ${entry.format ? entry.format(entry.get(hovered)) : entry.get(hovered)}`),
@@ -742,29 +786,36 @@ window.__ModuleLoader__.load({
         'div',
         null,
         h(
-          'svg',
-          {
-            className: 'dss-chart',
-            viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
-            role: 'img',
-            tabIndex: 0,
-            'aria-label': ariaLabel,
-            'aria-describedby': hoverTextId,
-            onPointerMove: onMove,
-            onPointerDown: onMove,
-            onPointerLeave: (event) => { if (event.pointerType !== 'touch') setHoverIndex(null) },
-            onKeyDown,
-          },
-          h('title', { key: 'title' }, ariaLabel),
-          children,
+          'div', { className: 'dss-chart__plot' },
+          h('div', { className: 'dss-chart__ylabels', 'aria-hidden': true },
+            ...[0, 0.5, 1].map((fraction) => h('span', {
+              key: fraction,
+              style: { top: `${100 * (PAD_TOP + fraction * (HEIGHT - PAD_TOP - PAD_BOTTOM)) / HEIGHT}%` },
+            }, `${Math.round(ceiling * (1 - fraction))}${unit}`)),
+          ),
+          h('svg', {
+              className: 'dss-chart',
+              viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
+              role: 'img',
+              tabIndex: 0,
+              'aria-label': ariaLabel,
+              'aria-describedby': hoverTextId,
+              onPointerMove: onMove,
+              onPointerDown: onMove,
+              onPointerLeave: (event) => { if (event.pointerType !== 'touch') setSelectedTime(null) },
+              onKeyDown,
+            },
+            h('title', { key: 'title' }, ariaLabel),
+            children,
+          ),
         ),
         h(
           'div',
           { className: 'dss-chart__axisrow' },
-          h('span', null, formatHistoryTime(from, range)),
-          h('span', { id: hoverTextId, className: 'dss-chart__hoverinfo', 'aria-live': 'polite' }, hoverText),
-          h('span', null, formatHistoryTime(until, range)),
+          h('span', null, labelTime(from)),
+          h('span', null, labelTime(until)),
         ),
+        h('div', { id: hoverTextId, className: 'dss-chart__hoverinfo', 'aria-live': 'polite' }, hoverText),
       )
     }
 
@@ -804,6 +855,8 @@ window.__ModuleLoader__.load({
       const until = Number.isFinite(data.until) ? data.until : now()
       const windowMs = RANGE_MS[range]
       const from = Number.isFinite(data.from) && data.from < until ? data.from : until - windowMs
+      const lastPoint = points.at(-1)
+      const lastSampleAt = Number.isFinite(data.lastSampleAt) ? data.lastSampleAt : lastPoint?.lastSampleAt
       return {
         points,
         from,
@@ -811,7 +864,8 @@ window.__ModuleLoader__.load({
         bucketMs: Number.isFinite(data.bucketMs) && data.bucketMs > 0 ? data.bucketMs : Math.ceil(windowMs / 300),
         disabled: Boolean(data.disabled),
         reason: typeof data.reason === 'string' ? data.reason : undefined,
-        lastSampleAt: Number.isFinite(data.lastSampleAt) ? data.lastSampleAt : points.length ? sampleEnd(points.at(-1)) : null,
+        lastSampleAt: Number.isFinite(lastSampleAt) ? lastSampleAt : null,
+        lastBucketAt: lastPoint?.t ?? null,
       }
     }
 
@@ -916,7 +970,12 @@ window.__ModuleLoader__.load({
       const chartWindow = { points, from, until, bucketMs: payload?.bucketMs, range }
       const availability = availabilityOf(points)
       const lastPoint = points.at(-1)
-      const windowLabel = `${formatHistoryTime(from, range)}–${formatHistoryTime(until, range)}`
+      const withDate = historyNeedsDate(range, from, until)
+      const formatTime = (timestamp, seconds = false) => formatHistoryTime(timestamp, range, seconds, withDate)
+      const windowLabel = `${formatTime(from)}–${formatTime(until)}`
+      const lastReadingLabel = payload?.lastSampleAt != null
+        ? `${t('lastSample')} ${formatTime(payload.lastSampleAt, true)}`
+        : payload?.lastBucketAt != null ? `${t('lastBucket')} ${formatTime(payload.lastBucketAt, true)}` : ''
       const rangeLabels = { '1h': 'range1h', '6h': 'range6h', '24h': 'range24h', '7d': 'range7d' }
 
       const header = h(
@@ -929,9 +988,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dss-page__sub' },
-            `${t('window')} ${windowLabel}${
-              payload?.lastSampleAt == null ? '' : ` · ${t('lastSample')} ${formatHistoryTime(payload.lastSampleAt, range, true)}`
-            }`,
+            `${t('window')} ${windowLabel}${lastReadingLabel === '' ? '' : ` · ${lastReadingLabel}`}`,
           ),
         ),
         h(
@@ -1225,6 +1282,8 @@ window.__ModuleLoader__.load({
       createHistoryReader,
       createHistoryTimeScale,
       formatHistoryTime,
+      historyNeedsDate,
+      historyPointAt,
       nearestHistoryPoint,
       segmentsOf,
       vramPercent,
