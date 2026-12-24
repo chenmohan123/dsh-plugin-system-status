@@ -31,7 +31,7 @@ A DSH plugin that shows live readings for the machine running the DSH Host. Open
 
 包名是 `dsh-plugin-system-status`（发布在 npm），`cordis.patch.yml` 里的行 id 是 `system-status`。
 
-`0.1.4` 的 DSH 版本要求为 `^0.3.0-rc.1`。正常使用时由 DSH 提供 Node 和 React。
+`0.1.5` 支持 DSH `^0.3.0-rc.1 || ^0.4.0-alpha.1`，由 DSH 提供 Node 和 React。升级到 DSH `0.4.0-alpha.1` 后，如果 `0.1.4` 显示「不兼容」，请安装兼容版本，或按上面的步骤从本地仓库安装。无需迁移历史数据。
 
 ## 数据与实现
 
@@ -64,7 +64,7 @@ node --check index.js
 node --test
 ```
 
-单测覆盖采样、历史聚合与留存、实时连接和历史面板逻辑。要运行已安装 DSH 的宿主集成测试，用 DSH 的 Node 运行时执行 `--test test/dsh-host.integration.test.js` 并设置 `DSH_SYSTEM_STATUS_INTEGRATION=1` 和 `DSH_INSTALL_DIR`。这个测试在临时目录和独立回环端口运行，验证历史接口认证、实时首帧、撤销会话后关闭流和插件卸载后的清理。
+单测覆盖采样、历史聚合与留存、实时连接和历史面板逻辑。要运行已安装 DSH 的宿主集成测试，用 DSH 的 Node 运行时执行 `--test test/dsh-host.integration.test.js` 并设置 `DSH_SYSTEM_STATUS_INTEGRATION=1` 和 `DSH_INSTALL_DIR`。测试用 DSH 自身的版本检查器验证插件声明和兼容范围边界，再用临时目录和独立回环端口验证历史接口认证、实时首帧、撤销会话后关闭流和插件卸载后的清理。
 
 目录结构：
 

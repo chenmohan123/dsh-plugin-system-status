@@ -7,8 +7,29 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as systemStatus from '../index.js'
+import manifest from '../package.json' with { type: 'json' }
 
 const enabled = process.env.DSH_SYSTEM_STATUS_INTEGRATION === '1'
+
+function bundled(name) {
+  assert.ok(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed CLI package directory')
+  const require = createRequire(resolve(process.env.DSH_INSTALL_DIR, 'package.json'))
+  return import(pathToFileURL(require.resolve(name)).href)
+}
+
+test('DSH admits the bundle on the installed runtime and both supported release lines', {
+  skip: !enabled,
+}, async () => {
+  const { evaluatePluginCompatibility } = await bundled('@deepseek-ai/dsh-app-boot')
+  // Direct Cordis activation below does not run the profile's version check.
+  assert.equal(evaluatePluginCompatibility(manifest), undefined)
+  for (const version of ['0.3.0-rc.1', '0.3.0-rc.5', '0.4.0-alpha.1', '0.4.1']) {
+    assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version)
+  }
+  for (const version of ['0.3.0-alpha.1', '0.4.0-alpha.0', '0.5.0-alpha.1']) {
+    assert.ok(evaluatePluginCompatibility(manifest, {}, version)?.requirements['engines.dsh'], version)
+  }
+})
 
 async function firstSample(reader) {
   const decoder = new TextDecoder()
@@ -30,9 +51,6 @@ test('the installed DSH authenticates the routes and releases sampling on teardo
   skip: !enabled,
   timeout: 20_000,
 }, async () => {
-  assert.ok(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed CLI package directory')
-  const require = createRequire(resolve(process.env.DSH_INSTALL_DIR, 'package.json'))
-  const bundled = (name) => import(pathToFileURL(require.resolve(name)).href)
   const { Context } = await bundled('@deepseek-ai/cordis')
   const { WebServer } = await bundled('@deepseek-ai/dsh-host-webserver')
   const connection = await bundled('@deepseek-ai/dsh-client-connection')
@@ -49,11 +67,13 @@ test('the installed DSH authenticates the routes and releases sampling on teardo
     const credential = `system_status_fixture=${randomUUID()}`
     let peer
     let replacement
-    await root.inject(['connection', 'connection.authentication'], (ctx) => {
+    // DSH 0.4 uses a colon for associated services; 0.3 uses a dot.
+    const authKey = root.get('connection:authentication') ? 'connection:authentication' : 'connection.authentication'
+    await root.inject(['connection', authKey], (ctx) => {
       const owner = { principal: { kind: 'owner' }, interactions: 'none' }
       peer = ctx.connection.createPeer(owner)
       replacement = ctx.connection.createPeer(owner)
-      ctx['connection.authentication'].register({
+      ctx[authKey].register({
         authenticate(request) {
           if (request.headers.cookie === credential) return peer
           if (request.headers.cookie === `${credential}-replacement`) return replacement
